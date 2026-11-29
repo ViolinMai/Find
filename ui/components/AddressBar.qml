@@ -883,97 +883,62 @@ RowLayout {
             }
         }
 
-        // Anonymous Mode Indicator & Toggle Pill (Shift+A)
+        // Compact Anonymous Mode Toggle Button (🕶️)
         Rectangle {
             visible: backend ? (backend.anonymousMode || backend.isMediaLibraryView || backend.isMediaHubView) : false
             implicitHeight: Math.round(28 * Theme.scaleFactor)
-            implicitWidth: anonRow.implicitWidth + 14
+            implicitWidth: Math.round(30 * Theme.scaleFactor)
             radius: Theme.radiusMedium
-            color: (backend && backend.anonymousMode) ? "#35f59e0b" : Theme.bgCard
+            color: (backend && backend.anonymousMode) ? "#35f59e0b" : (anonCompactMouse.containsMouse ? Theme.bgHover : Theme.bgCard)
             border.color: (backend && backend.anonymousMode) ? "#f59e0b" : Theme.borderDim
             border.width: 1
             Layout.alignment: Qt.AlignVCenter
 
-            RowLayout {
-                id: anonRow
+            Text {
                 anchors.centerIn: parent
-                spacing: 5
-
-                Text {
-                    text: (backend && backend.anonymousMode) ? "🕵️ ANON: ON" : "🕵️ ANON"
-                    color: (backend && backend.anonymousMode) ? "#fbbf24" : Theme.textSecondary
-                    font.pixelSize: Theme.fontSizeSmall
-                    font.bold: true
-                }
-
-                Rectangle {
-                    visible: !root.isUltraCompactBar
-                    implicitWidth: anonKeyTxt.implicitWidth + 8
-                    implicitHeight: Math.round(18 * Theme.scaleFactor)
-                    radius: Theme.radiusSmall
-                    color: (backend && backend.anonymousMode) ? "#f59e0b" : Theme.bgSurface
-
-                    Text {
-                        id: anonKeyTxt
-                        anchors.centerIn: parent
-                        text: "Shift+A"
-                        color: (backend && backend.anonymousMode) ? "#18181c" : Theme.textTertiary
-                        font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
-                        font.bold: true
-                    }
-                }
+                text: "🕶️"
+                font.pixelSize: Theme.fontSizeMedium
+                opacity: (backend && backend.anonymousMode) ? 1.0 : 0.65
             }
 
+            ToolTip.visible: anonCompactMouse.containsMouse
+            ToolTip.text: (backend && backend.anonymousMode) ? "Anonymous Mode: ON (Shift+A)" : "Anonymous Mode: OFF (Shift+A)"
+
             MouseArea {
+                id: anonCompactMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: if (backend) backend.toggleAnonymousMode()
             }
         }
 
-        // Media Library Active Pill & Subtitle ('C') Toggle Indicator
+        // Compact Subtitles Toggle Button (CC)
         Rectangle {
             visible: backend ? backend.isMediaLibraryView : false
             implicitHeight: Math.round(28 * Theme.scaleFactor)
-            implicitWidth: mediaBadgeRow.implicitWidth + 14
+            implicitWidth: Math.round(32 * Theme.scaleFactor)
             radius: Theme.radiusMedium
-            color: (backend && backend.showSubtitlesInMedia) ? "#280078d4" : Theme.bgCard
-            border.color: (backend && backend.showSubtitlesInMedia) ? Theme.accent : Theme.borderDim
+            color: (backend && backend.showSubtitlesInMedia) ? Theme.accent : (ccCompactMouse.containsMouse ? Theme.bgHover : Theme.bgCard)
+            border.color: (backend && backend.showSubtitlesInMedia) ? Theme.accentHover : Theme.borderDim
             border.width: 1
             Layout.alignment: Qt.AlignVCenter
 
-            RowLayout {
-                id: mediaBadgeRow
+            Text {
                 anchors.centerIn: parent
-                spacing: 5
-
-                Text {
-                    text: (backend && backend.isMovieFolderView) ? "🎬 Movies" : "📺 Media"
-                    color: Theme.textPrimary
-                    font.pixelSize: Theme.fontSizeSmall
-                    font.bold: true
-                }
-
-                Rectangle {
-                    visible: !root.isUltraCompactBar
-                    implicitWidth: subStateText.implicitWidth + 8
-                    implicitHeight: Math.round(18 * Theme.scaleFactor)
-                    radius: Theme.radiusSmall
-                    color: (backend && backend.showSubtitlesInMedia) ? Theme.accent : Theme.bgSurface
-
-                    Text {
-                        id: subStateText
-                        anchors.centerIn: parent
-                        text: (backend && backend.showSubtitlesInMedia) ? "SUB: ON (C)" : "SUB: HIDDEN (C)"
-                        color: (backend && backend.showSubtitlesInMedia) ? "#ffffff" : Theme.textTertiary
-                        font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
-                        font.bold: true
-                    }
-                }
+                text: "CC"
+                color: (backend && backend.showSubtitlesInMedia) ? "#ffffff" : Theme.textSecondary
+                font.pixelSize: Math.round(10 * Theme.scaleFactor)
+                font.bold: true
             }
 
+            ToolTip.visible: ccCompactMouse.containsMouse
+            ToolTip.text: (backend && backend.showSubtitlesInMedia) ? "Subtitles Visible (Press C to Hide)" : "Subtitles Hidden (Press C to Show)"
+
             MouseArea {
+                id: ccCompactMouse
                 anchors.fill: parent
+                hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: if (backend) backend.toggleSubtitlesInMedia()
             }

@@ -128,10 +128,9 @@ def main():
     app.setOrganizationName("Find")
     app.setDesktopFileName("find")
 
-    # Only forward to an existing instance if explicitly invoked with --select (e.g. browser "Show in Folder");
-    # otherwise always allow opening multiple independent Find windows simultaneously!
-    if bool(args.select) and not is_picker_launch and not is_mediahub_launch and not getattr(args, "new_window", False):
-        if _try_send_to_existing_instance(cleaned_paths, True):
+    # Forward external file/folder open requests (e.g. Firefox downloads / Show in Folder) to the active instance as a new tab
+    if (bool(args.select) or bool(cleaned_paths)) and not is_picker_launch and not is_mediahub_launch and not getattr(args, "new_window", False):
+        if _try_send_to_existing_instance(cleaned_paths, bool(args.select)):
             sys.exit(0)
 
     engine = QQmlApplicationEngine()
@@ -198,21 +197,31 @@ def main():
 
         backend.openInternalPicker(mode, args.filter, title, suggested_name)
     elif cleaned_paths:
+        has_restored_session = bool(backend.restoreLastSession and len(backend._tabs) > 0)
         first_p = cleaned_paths[0]
         if args.select and os.path.exists(first_p):
-            parent_d = os.path.dirname(first_p)
+            parent_d = first_p if os.path.isdir(first_p) else os.path.dirname(first_p)
             if os.path.isdir(parent_d):
-                backend.navigateTo(parent_d)
+                if has_restored_session:
+                    backend.addTab(parent_d)
+                else:
+                    backend.navigateTo(parent_d)
                 backend.selectMultiplePaths(cleaned_paths)
         elif os.path.isdir(first_p) or first_p in ("recent://", "trash://", "favorites://", "mediahub://") or first_p.startswith("analyzer://"):
-            backend.navigateTo(first_p)
+            if has_restored_session:
+                backend.addTab(first_p)
+            else:
+                backend.navigateTo(first_p)
             for extra_p in cleaned_paths[1:]:
                 if os.path.isdir(extra_p) or extra_p in ("recent://", "trash://", "favorites://", "mediahub://") or extra_p.startswith("analyzer://"):
                     backend.addTab(extra_p)
         elif os.path.exists(first_p):
             parent_d = os.path.dirname(first_p)
             if os.path.isdir(parent_d):
-                backend.navigateTo(parent_d)
+                if has_restored_session:
+                    backend.addTab(parent_d)
+                else:
+                    backend.navigateTo(parent_d)
                 backend.selectMultiplePaths(cleaned_paths)
 
     app.setQuitOnLastWindowClosed(is_mediahub_launch or is_picker_launch)

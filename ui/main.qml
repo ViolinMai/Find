@@ -56,6 +56,7 @@ ApplicationWindow {
     property string pendingDropOperation: "copy"
     property string conflictSourcePath: ""
     property string conflictFileName: ""
+    property bool switchedTabDuringDrag: false
 
     property var topFavoritesModel: backend ? backend.getFavorites() : []
     property var topQuickAccessModel: backend ? backend.getQuickAccessLocations() : []
@@ -123,12 +124,13 @@ ApplicationWindow {
         onTriggered: root.activeToastText = ""
     }
 
-    function requestSmartDrop(urlsList, destDir, dropPointX, dropPointY, modifiers) {
+    function requestSmartDrop(urlsList, destDir, dropPointX, dropPointY, modifiers, forceAskMenu) {
         if (!backend || !destDir || destDir === "recent://") return
         var cleanPaths = backend.filterValidDropSources(urlsList, destDir)
         if (!cleanPaths || cleanPaths.length === 0) return
 
         if (destDir === "trash://") {
+            root.switchedTabDuringDrag = false
             for (var i = 0; i < cleanPaths.length; i++) {
                 backend.moveToTrash(cleanPaths[i])
             }
@@ -138,8 +140,11 @@ ApplicationWindow {
         pendingDropUrls = cleanPaths
         pendingDropDestDir = destDir
 
+        var shouldAsk = Boolean(forceAskMenu) || root.switchedTabDuringDrag
+        root.switchedTabDuringDrag = false
+
         var mods = modifiers !== undefined ? modifiers : 0
-        if (mods & Qt.AltModifier) {
+        if ((mods & Qt.AltModifier) || shouldAsk) {
             if (dropPointX !== undefined && dropPointY !== undefined) {
                 dropActionMenu.x = Math.max(8, Math.min(dropPointX, root.width - dropActionMenu.width - 12))
                 dropActionMenu.y = Math.max(8, Math.min(dropPointY, root.height - dropActionMenu.height - 12))
@@ -754,7 +759,7 @@ ApplicationWindow {
                                     }
                                     if (urls.length > 0) {
                                         var winPt = tabPill.mapToItem(root.contentItem, drop.x, drop.y)
-                                        root.requestSmartDrop(urls, modelData.path, winPt.x, winPt.y)
+                                        root.requestSmartDrop(urls, modelData.path, winPt.x, winPt.y, drop.modifiers, true)
                                         drop.acceptProposedAction()
                                     }
                                 }
@@ -769,6 +774,7 @@ ApplicationWindow {
                         property int targetIdx: -1
                         onTriggered: {
                             if (backend && targetIdx >= 0) {
+                                root.switchedTabDuringDrag = true
                                 backend.switchTab(targetIdx)
                             }
                         }
@@ -1045,15 +1051,15 @@ ApplicationWindow {
             }
         }
 
-        // Floating Live Compression Progress Card
+        // Floating Live Transfer / Compression Progress Card
         Rectangle {
             visible: backend ? backend.isCompressing : false
             anchors.bottom: parent.bottom
             anchors.bottomMargin: Math.round(112 * Theme.scaleFactor)
             anchors.horizontalCenter: parent.horizontalCenter
             z: 99998
-            width: Math.min(Math.round(360 * Theme.scaleFactor), parent.width - 32)
-            height: Math.round(62 * Theme.scaleFactor)
+            width: Math.min(Math.round(440 * Theme.scaleFactor), parent.width - 32)
+            height: Math.round(64 * Theme.scaleFactor)
             radius: Theme.radiusLarge
             color: "#f218181f"
             border.color: Theme.accent
@@ -1068,12 +1074,12 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     spacing: 8
                     Text {
-                        text: "🗜️"
+                        text: "⚡"
                         font.pixelSize: Theme.fontSizeMedium
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: backend ? backend.compressionStatus : "Compressing..."
+                        text: backend ? backend.compressionStatus : "Working..."
                         color: Theme.textPrimary
                         font.pixelSize: Theme.fontSizeSmall
                         font.bold: true
@@ -1084,6 +1090,26 @@ ApplicationWindow {
                         color: Theme.accent
                         font.pixelSize: Theme.fontSizeSmall
                         font.bold: true
+                    }
+                    Rectangle {
+                        width: Math.round(20 * Theme.scaleFactor)
+                        height: Math.round(20 * Theme.scaleFactor)
+                        radius: Theme.radiusSmall
+                        color: dismissProgMouse.containsMouse ? "#35f87171" : "transparent"
+                        Text {
+                            anchors.centerIn: parent
+                            text: "✕"
+                            color: dismissProgMouse.containsMouse ? Theme.textDanger : Theme.textSecondary
+                            font.pixelSize: Math.round(10 * Theme.scaleFactor)
+                            font.bold: true
+                        }
+                        MouseArea {
+                            id: dismissProgMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: if (backend) backend.dismissProgressCard()
+                        }
                     }
                 }
 
@@ -1196,6 +1222,7 @@ ApplicationWindow {
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(Math.round(460 * Theme.scaleFactor), root.width - 24)
+        padding: 16
 
         property string originalPath: ""
         property string originalFileName: ""
@@ -1210,7 +1237,8 @@ ApplicationWindow {
         }
 
         header: Rectangle {
-            height: Math.round(44 * Theme.scaleFactor)
+            implicitHeight: Math.round(44 * Theme.scaleFactor)
+            height: implicitHeight
             color: Theme.bgCard
             radius: Theme.radiusLarge
 
@@ -1229,8 +1257,7 @@ ApplicationWindow {
             }
         }
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
             spacing: Math.round(12 * Theme.scaleFactor)
 
             Text {
@@ -1343,6 +1370,7 @@ ApplicationWindow {
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(Math.round(450 * Theme.scaleFactor), root.width - 24)
+        padding: 16
         closePolicy: Popup.NoAutoClose
 
         background: Rectangle {
@@ -1353,7 +1381,8 @@ ApplicationWindow {
         }
 
         header: Rectangle {
-            height: Math.round(44 * Theme.scaleFactor)
+            implicitHeight: Math.round(44 * Theme.scaleFactor)
+            height: implicitHeight
             color: Theme.bgCard
             radius: Theme.radiusLarge
 
@@ -1372,8 +1401,7 @@ ApplicationWindow {
             }
         }
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
             spacing: Math.round(12 * Theme.scaleFactor)
 
             Text {

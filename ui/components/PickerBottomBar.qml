@@ -136,6 +136,7 @@ Rectangle {
             modal: true
             anchors.centerIn: Overlay.overlay
             width: Math.round(380 * Theme.scaleFactor)
+            padding: 16
 
             background: Rectangle {
                 color: Theme.bgSurface
@@ -144,8 +145,7 @@ Rectangle {
                 radius: Theme.radiusLarge
             }
 
-            ColumnLayout {
-                anchors.fill: parent
+            contentItem: ColumnLayout {
                 spacing: 12
                 Text {
                     Layout.fillWidth: true

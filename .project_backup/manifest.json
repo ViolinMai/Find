@@ -1,7 +1,6 @@
 {
   "modified": [
-    "core/backend.py",
-    "ui/main.qml"
+    "core/backend.py"
   ],
   "created": []
 }

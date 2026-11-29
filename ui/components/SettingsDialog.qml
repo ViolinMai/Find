@@ -28,6 +28,7 @@ Dialog {
     property var mediaHubRowsList: backend ? backend.getMediaHubRowConfig() : []
     property int mediaHubHiddenCount: backend ? backend.getMediaHubHiddenCount() : 0
     property var ignoredAiringList: backend ? backend.getIgnoredAiringItems() : []
+    property var customAiringList: backend ? backend.getCustomAiringWorks() : []
     property var savedDesktopList: backend ? backend.getSavedDesktopApps() : []
     property var defaultIconsMap: backend ? backend.getDefaultTypeIcons() : ({})
     property var notifConfig: backend ? backend.getNotificationSettings() : ({})
@@ -96,6 +97,10 @@ Dialog {
                 } else if (root.activePickerTarget === "media_lib_movies") {
                     backend.addMediaLibrary(selected, "movies")
                     root.mediaLibsList = backend.getMediaLibraries()
+                } else if (root.activePickerTarget.startsWith("link_custom_airing_")) {
+                    var targetAid = root.activePickerTarget.replace("link_custom_airing_", "")
+                    backend.linkAiringToMediaFolder(targetAid, selected)
+                    root.customAiringList = backend.getCustomAiringWorks()
                 } else if (root.activePickerTarget.startsWith("def_icon_")) {
                     var key = root.activePickerTarget.replace("def_icon_", "")
                     backend.setDefaultTypeIcon(key, selected)
@@ -112,6 +117,7 @@ Dialog {
                 root.mediaHubRowsList = backend.getMediaHubRowConfig()
                 root.mediaHubHiddenCount = backend.getMediaHubHiddenCount()
                 root.ignoredAiringList = backend.getIgnoredAiringItems()
+                root.customAiringList = backend.getCustomAiringWorks()
             }
         }
         function onFavoritesUpdated() {
@@ -1304,6 +1310,129 @@ Dialog {
                     spacing: 14
 
                     SectionCard {
+                        sectionTitle: "🖥️ Media Hub Scale & Visual Settings (--mh)"
+                        sectionSubtitle: "Independent scaling and GPU visual effects applied exclusively to the Media Hub window."
+
+                        // Media Hub UI Scale Slider
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            Text {
+                                text: "Media Hub UI Scale:"
+                                color: Theme.textSecondary
+                                font.pixelSize: Theme.fontSizeNormal
+                                Layout.preferredWidth: Math.round(160 * Theme.scaleFactor)
+                            }
+
+                            Slider {
+                                id: mhScaleSlider
+                                Layout.fillWidth: true
+                                from: 0.85
+                                to: 2.10
+                                stepSize: 0.05
+                                value: (typeof backend !== "undefined" && backend) ? backend.mediaHubScaleFactor : 1.35
+                                onMoved: if (backend) backend.setMediaHubScaleFactor(value)
+                            }
+
+                            Text {
+                                text: Math.round(mhScaleSlider.value * 100) + "%"
+                                color: Theme.accent
+                                font.bold: true
+                                font.pixelSize: Theme.fontSizeNormal
+                                Layout.preferredWidth: Math.round(52 * Theme.scaleFactor)
+                                horizontalAlignment: Text.AlignRight
+                            }
+
+                            ActionBtn {
+                                text: "↺ 135%"
+                                onClicked: if (backend) backend.setMediaHubScaleFactor(1.35)
+                            }
+                        }
+
+                        // Transparent Blur Window Switch
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    text: "Transparent Window (Compositor Blur)"
+                                    color: Theme.textPrimary
+                                    font.pixelSize: Theme.fontSizeNormal
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: "Enables translucent background allowing Hyprland compositor blur to shine through"
+                                    color: Theme.textTertiary
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
+                            }
+
+                            Switch {
+                                checked: (typeof backend !== "undefined" && backend) ? backend.mediaHubTransparentBlur : false
+                                onToggled: if (backend) backend.setMediaHubTransparentBlur(checked)
+                            }
+                        }
+
+                        // 3D Perspective Tilt on GPU Cards Switch
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    text: "Interactive 3D Perspective Tilt (GPU)"
+                                    color: Theme.textPrimary
+                                    font.pixelSize: Theme.fontSizeNormal
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: "Media cards smoothly tilt following mouse cursor with optimized dynamic soft drop shadows"
+                                    color: Theme.textTertiary
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
+                            }
+
+                            Switch {
+                                checked: (typeof backend !== "undefined" && backend) ? backend.mediaHub3dCards : true
+                                onToggled: if (backend) backend.setMediaHub3dCards(checked)
+                            }
+                        }
+
+                        // Home Page Last-Watched Backdrop Switch
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    text: "Home Page Last-Watched Backdrop"
+                                    color: Theme.textPrimary
+                                    font.pixelSize: Theme.fontSizeNormal
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: "Displays the ambient backdrop of the latest active work in the main Media Hub view"
+                                    color: Theme.textTertiary
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
+                            }
+
+                            Switch {
+                                checked: (typeof backend !== "undefined" && backend) ? backend.mediaHubHomeBackdrop : true
+                                onToggled: if (backend) backend.setMediaHubHomeBackdrop(checked)
+                            }
+                        }
+                    }
+
+                    SectionCard {
                         sectionTitle: "Jellyfin Server Integration (Optional Sync & Chapters)"
                         sectionSubtitle: "Syncs watch progress, official episode titles, synopsis, and injects chapter segments into MPV for your Skipper. Automatically falls back to local mode if token is empty or server is unreachable."
 
@@ -1555,6 +1684,22 @@ Dialog {
                             }
                         }
 
+                        RowLayout {
+                            Layout.fillWidth: true
+                            Text {
+                                text: "📡 Show Aired But Not-Downloaded Episodes (UNWATCHED Placeholder in Airing Shows):"
+                                color: Theme.textPrimary
+                                font.bold: true
+                                font.pixelSize: Theme.fontSizeSmall
+                                Layout.fillWidth: true
+                                wrapMode: Text.WordWrap
+                            }
+                            Switch {
+                                checked: backend ? backend.showMissingAiringEpisodes : true
+                                onToggled: if (backend) backend.setShowMissingAiringEpisodes(checked)
+                            }
+                        }
+
                         ColumnLayout {
                             Layout.fillWidth: true
                             spacing: 6
@@ -1749,6 +1894,145 @@ Dialog {
                                         ActionBtn {
                                             text: "↩ Restore"
                                             onClicked: if (backend) backend.restoreIgnoredAiringItem(modelData.id)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        sectionTitle: "📌 Custom Local Airing Works (Add by AniList ID)"
+                        sectionSubtitle: "Track any anime from AniList locally without adding it to your MAL list. Fetches poster, airing countdown, and episode titles automatically, and can be linked to any local folder."
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            TextField {
+                                id: customAnilistIdInput
+                                Layout.fillWidth: true
+                                placeholderText: "Enter AniList ID or URL (e.g. 170942 or https://anilist.co/anime/170942/...)"
+                                color: Theme.textPrimary
+                                font.family: "monospace"
+                                font.pixelSize: Theme.fontSizeSmall
+                                selectByMouse: true
+                                onAccepted: {
+                                    if (backend && text.trim() !== "") {
+                                        backend.addCustomAiringByAnilistId(text.trim())
+                                        text = ""
+                                    }
+                                }
+                                background: Rectangle {
+                                    implicitHeight: Math.round(32 * Theme.scaleFactor)
+                                    color: Theme.bgSurface
+                                    radius: 4
+                                    border.color: customAnilistIdInput.activeFocus ? Theme.accent : Theme.borderDim
+                                }
+                            }
+
+                            ActionBtn {
+                                text: "＋ Add & Track"
+                                isPrimary: true
+                                enabled: customAnilistIdInput.text.trim() !== ""
+                                onClicked: {
+                                    if (backend && customAnilistIdInput.text.trim() !== "") {
+                                        backend.addCustomAiringByAnilistId(customAnilistIdInput.text.trim())
+                                        customAnilistIdInput.text = ""
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: root.customAiringList.length === 0
+                            text: "No custom AniList works added yet. Paste any AniList anime ID above to start tracking."
+                            color: Theme.textTertiary
+                            font.pixelSize: Theme.fontSizeSmall
+                        }
+
+                        ColumnLayout {
+                            visible: root.customAiringList.length > 0
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Repeater {
+                                model: root.customAiringList
+                                delegate: Rectangle {
+                                    Layout.fillWidth: true
+                                    height: Math.round(52 * Theme.scaleFactor)
+                                    radius: Theme.radiusSmall
+                                    color: Theme.bgSurface
+                                    border.color: Theme.borderDim
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 8
+                                        spacing: 10
+
+                                        Rectangle {
+                                            width: Math.round(28 * Theme.scaleFactor)
+                                            height: Math.round(40 * Theme.scaleFactor)
+                                            radius: Theme.radiusSmall
+                                            color: Theme.bgCard
+                                            clip: true
+
+                                            Image {
+                                                anchors.fill: parent
+                                                visible: modelData.poster !== undefined && modelData.poster !== ""
+                                                source: visible ? ("file://" + modelData.poster) : ""
+                                                fillMode: Image.PreserveAspectCrop
+                                                asynchronous: true
+                                                smooth: true
+                                            }
+                                            Text {
+                                                anchors.centerIn: parent
+                                                visible: !modelData.poster || modelData.poster === ""
+                                                text: "📡"
+                                                font.pixelSize: Theme.fontSizeSmall
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 1
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.title + "  (AniList #" + modelData.id + ")"
+                                                color: Theme.textPrimary
+                                                font.bold: true
+                                                font.pixelSize: Theme.fontSizeSmall
+                                                elide: Text.ElideRight
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: (modelData.linked_path !== "" ? ("🔗 " + modelData.linked_path) : "Not linked to a local folder")
+                                                      + (modelData.ep_titles_count > 0 ? ("  •  " + modelData.ep_titles_count + " ep titles") : "")
+                                                color: modelData.linked_path !== "" ? "#34d399" : Theme.textTertiary
+                                                font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
+                                                elide: Text.ElideMiddle
+                                            }
+                                        }
+
+                                        ActionBtn {
+                                            text: modelData.linked_path !== "" ? "🔗 Change Folder" : "🔗 Link Folder"
+                                            onClicked: {
+                                                root.activePickerTarget = "link_custom_airing_" + modelData.airing_id
+                                                backend.openInternalPicker("folder", "", "Select Local Folder for " + modelData.title)
+                                            }
+                                        }
+
+                                        ActionBtn {
+                                            visible: modelData.linked_path !== ""
+                                            text: "⛓️‍💥"
+                                            onClicked: if (backend) backend.linkAiringToMediaFolder(modelData.airing_id, "")
+                                        }
+
+                                        ActionBtn {
+                                            text: "🗑️ Remove"
+                                            isDanger: true
+                                            onClicked: if (backend) backend.removeCustomAiringWork(modelData.airing_id)
                                         }
                                     }
                                 }

@@ -31,6 +31,9 @@ class FileListModel(QAbstractListModel):
     IsSelectedRole = Qt.ItemDataRole.UserRole + 26
     DurationStrRole = Qt.ItemDataRole.UserRole + 27
     HasArabicSubRole = Qt.ItemDataRole.UserRole + 28
+    IsPinnedRole = Qt.ItemDataRole.UserRole + 29
+    IsMissingEpRole = Qt.ItemDataRole.UserRole + 30
+    SeasonNumRole = Qt.ItemDataRole.UserRole + 31
 
     FIELD_TO_ROLE = {
         "name": NameRole,
@@ -61,6 +64,9 @@ class FileListModel(QAbstractListModel):
         "is_selected": IsSelectedRole,
         "duration_str": DurationStrRole,
         "has_arabic_sub": HasArabicSubRole,
+        "is_pinned": IsPinnedRole,
+        "is_missing_episode": IsMissingEpRole,
+        "season_num": SeasonNumRole,
     }
 
     def __init__(self, parent=None):
@@ -134,6 +140,13 @@ class FileListModel(QAbstractListModel):
             return str(entry.get("duration_str", ""))
         elif role == self.HasArabicSubRole:
             return bool(entry.get("has_arabic_sub", False))
+        elif role == self.IsPinnedRole:
+            return bool(entry.get("is_pinned", False))
+        elif role == self.IsMissingEpRole:
+            return bool(entry.get("is_missing_episode", False))
+        elif role == self.SeasonNumRole:
+            val = entry.get("season_num", -1)
+            return int(val) if val is not None else -1
         return None
 
     def roleNames(self):
@@ -166,6 +179,9 @@ class FileListModel(QAbstractListModel):
             self.IsSelectedRole: b"is_selected",
             self.DurationStrRole: b"duration_str",
             self.HasArabicSubRole: b"has_arabic_sub",
+            self.IsPinnedRole: b"is_pinned",
+            self.IsMissingEpRole: b"is_missing_episode",
+            self.SeasonNumRole: b"season_num",
         }
 
     def sync_selection_paths(self, new_paths: list):

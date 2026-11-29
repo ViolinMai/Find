@@ -37,6 +37,7 @@ StyledMenu {
     readonly property bool canInstallFontsTarget: (backend && targetPath !== "") ? backend.canInstallFontsFrom(targetPath) : false
     readonly property bool canResumeTargetFolder: (backend && root.isDir && targetPath !== "") ? backend.canResumeFolder(targetPath) : false
     readonly property bool isFavoritedTarget: (backend && targetPath !== "") ? backend.isPathFavorited(targetPath) : false
+    readonly property bool isPinnedTarget: (backend && targetPath !== "") ? backend.isItemPinned(targetPath) : false
     readonly property bool isInTrash: backend ? backend.isTrashView : false
     property string showPath: ""
     property bool isAiringItem: false
@@ -131,7 +132,16 @@ StyledMenu {
     }
 
     StyledMenuItem {
-        visible: root.isAiringItem
+        visible: root.isAiringItem && root.airingId.startsWith("al_")
+        iconGlyph: "🗑️"
+        text: "Remove Custom AniList Work"
+        isDanger: true
+        font.bold: true
+        onTriggered: if (backend) backend.removeCustomAiringWork(root.airingId)
+    }
+
+    StyledMenuItem {
+        visible: root.isAiringItem && !root.airingId.startsWith("al_")
         iconGlyph: "🚫"
         text: "Ignore this from Airing"
         isDanger: true
@@ -175,6 +185,16 @@ StyledMenu {
         visible: root.isDir
         font.bold: true
         onTriggered: if (backend) backend.openStorageAnalyzer(root.targetPath)
+    }
+
+    StyledMenuItem {
+        iconGlyph: "📌"
+        text: root.isPinnedTarget ? "Unpin from Top" : "Pin to Top"
+        font.bold: true
+        visible: !root.isInTrash && !root.isAiringItem && backend && backend.currentPath !== "mediahub://" && backend.currentPath !== "favorites://" && backend.currentPath !== "recent://"
+        onTriggered: {
+            if (backend) backend.togglePinItem(root.targetPath)
+        }
     }
 
     StyledMenuItem {
@@ -491,6 +511,7 @@ StyledMenu {
         title: "Rename Item"
         anchors.centerIn: Overlay.overlay
         width: Math.min(Math.round(360 * Theme.scaleFactor), Overlay.overlay ? Overlay.overlay.width - 32 : 420)
+        padding: 16
         modal: true
 
         background: Rectangle {
@@ -501,7 +522,8 @@ StyledMenu {
         }
 
         header: Rectangle {
-            height: Math.round(40 * Theme.scaleFactor)
+            implicitHeight: Math.round(40 * Theme.scaleFactor)
+            height: implicitHeight
             color: Theme.bgCard
             radius: Theme.radiusLarge
             Text {
@@ -515,8 +537,7 @@ StyledMenu {
             }
         }
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
             spacing: 12
 
             TextField {
@@ -590,6 +611,7 @@ StyledMenu {
         title: "Add to Archive"
         anchors.centerIn: Overlay.overlay
         width: Math.min(Math.round(410 * Theme.scaleFactor), Overlay.overlay ? Overlay.overlay.width - 32 : 440)
+        padding: 16
         modal: true
 
         property string selectedFormat: "zip"
@@ -602,7 +624,8 @@ StyledMenu {
         }
 
         header: Rectangle {
-            height: Math.round(42 * Theme.scaleFactor)
+            implicitHeight: Math.round(42 * Theme.scaleFactor)
+            height: implicitHeight
             color: Theme.bgCard
             radius: Theme.radiusLarge
             Text {
@@ -616,8 +639,7 @@ StyledMenu {
             }
         }
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
             spacing: 12
 
             Text {

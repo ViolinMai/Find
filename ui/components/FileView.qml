@@ -12,7 +12,69 @@ Rectangle {
     readonly property bool showModifiedCol: width >= Math.round(420 * Theme.scaleFactor)
     readonly property bool showSizeCol: width >= Math.round(290 * Theme.scaleFactor)
     property string hoveredSubfolderPath: ""
+    property var scrollMemoryMap: ({})
+    property string activeTrackedDir: ""
+    property bool isRestoringScroll: false
     readonly property bool hasOpenModal: permDeleteDialog.visible || airingLinkDialog.visible || desktopMakerModal.visible || propertiesModal.visible || dolphinMenu.visible || dolphinMenu.hasDialogOpen || backgroundMenu.visible
+
+    function saveScrollForCurrentDir() {
+        if (!backend || isRestoringScroll || !activeTrackedDir || activeTrackedDir === "mediahub://") return
+        var isGrid = backend.viewMode === "grid"
+        var av = isGrid ? fileGridView : fileListView
+        if (!av || av.count <= 0) return
+        var curY = Math.max(0, av.contentY)
+        var topIdx = isGrid
+                     ? Math.max(0, Math.floor(curY / Math.max(1, fileGridView.cellHeight)) * Math.max(1, fileGridView.actualCols))
+                     : Math.max(0, Math.floor(curY / Math.max(1, fileListView.uniformRowHeight)))
+        var topEnt = backend.files ? backend.files.get_entry_at(Math.min(av.count - 1, topIdx)) : null
+        scrollMemoryMap[activeTrackedDir] = {
+            y: curY,
+            topPath: topEnt ? String(topEnt.path || "") : "",
+            viewMode: backend.viewMode
+        }
+    }
+
+    function restoreScrollForDir(dirPath) {
+        if (!backend || !dirPath || dirPath === "mediahub://") return
+        var mem = scrollMemoryMap[dirPath]
+        var isGrid = backend.viewMode === "grid"
+        var av = isGrid ? fileGridView : fileListView
+        var scroller = isGrid ? gridSmoothScroller : listSmoothScroller
+        if (!av) return
+
+        isRestoringScroll = true
+        if (scroller) scroller.stopScroll()
+
+        var targetY = 0
+        if (mem) {
+            if (mem.topPath && backend.files) {
+                var idx = backend.files.get_row_for_path(mem.topPath)
+                if (idx >= 0) {
+                    if (isGrid) {
+                        var cols = Math.max(1, fileGridView.actualCols)
+                        targetY = Math.floor(idx / cols) * Math.max(1, fileGridView.cellHeight)
+                    } else {
+                        targetY = idx * Math.max(1, fileListView.uniformRowHeight)
+                    }
+                } else {
+                    targetY = mem.y || 0
+                }
+            } else {
+                targetY = mem.y || 0
+            }
+        }
+        var maxY = Math.max(0, av.contentHeight - av.height)
+        av.contentY = Math.max(0, Math.min(maxY, targetY))
+        if (scroller) scroller.stopScroll()
+        restoreScrollResetTimer.restart()
+    }
+
+    Timer {
+        id: restoreScrollResetTimer
+        interval: 60
+        repeat: false
+        onTriggered: root.isRestoringScroll = false
+    }
 
     function extractDropUrls(drop) {
         var urls = []
@@ -47,6 +109,14 @@ Rectangle {
 
     Connections {
         target: backend
+        function onCurrentPathChanged() {
+            root.saveScrollForCurrentDir()
+            root.activeTrackedDir = backend ? backend.currentPath : ""
+        }
+        function onDirectoryModelLoaded(loadedPath) {
+            root.activeTrackedDir = loadedPath
+            Qt.callLater(function() { root.restoreScrollForDir(loadedPath) })
+        }
         function onScrollToSelectionRequested() {
             root.syncViewScrollToSelection(true)
         }
@@ -87,6 +157,7 @@ Rectangle {
         modal: true
         anchors.centerIn: Overlay.overlay
         width: Math.min(Math.round(420 * Theme.scaleFactor), root.width - 24)
+        padding: 16
 
         property string targetPath: ""
         property bool emptyAllMode: false
@@ -99,7 +170,8 @@ Rectangle {
         }
 
         header: Rectangle {
-            height: Math.round(42 * Theme.scaleFactor)
+            implicitHeight: Math.round(42 * Theme.scaleFactor)
+            height: implicitHeight
             color: Theme.bgCard
             radius: Theme.radiusLarge
             Text {
@@ -113,8 +185,7 @@ Rectangle {
             }
         }
 
-        ColumnLayout {
-            anchors.fill: parent
+        contentItem: ColumnLayout {
             spacing: 12
 
             Text {
@@ -222,7 +293,8 @@ Rectangle {
         }
 
         header: Rectangle {
-            height: Math.round(44 * Theme.scaleFactor)
+            implicitHeight: Math.round(44 * Theme.scaleFactor)
+            height: implicitHeight
             color: Theme.bgCard
             radius: Theme.radiusLarge
             RowLayout {
@@ -1006,6 +1078,67 @@ Rectangle {
                     }
                 }
 
+                // SEASON SELECTOR BAR IN STANDARD FILE BROWSER (Only when > 1 non-empty season)
+                Rectangle {
+                    visible: backend && !backend.isMediaHubView && backend.availableSeasons && backend.availableSeasons.length > 1
+                    Layout.fillWidth: true
+                    implicitHeight: Math.round(38 * Theme.scaleFactor)
+                    color: Theme.bgSurface
+
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Theme.borderDim
+                    }
+
+                    Flickable {
+                        anchors.fill: parent
+                        anchors.leftMargin: 12
+                        anchors.rightMargin: 12
+                        contentWidth: browserSeasonRow.implicitWidth
+                        contentHeight: height
+                        clip: true
+                        boundsBehavior: Flickable.StopAtBounds
+
+                        RowLayout {
+                            id: browserSeasonRow
+                            height: parent.height
+                            spacing: 6
+
+                            Repeater {
+                                model: backend ? backend.availableSeasons : []
+                                delegate: Rectangle {
+                                    readonly property bool isCurrSeason: backend ? (backend.selectedSeason === modelData.season) : false
+                                    implicitHeight: Math.round(26 * Theme.scaleFactor)
+                                    implicitWidth: brSeasonTxt.implicitWidth + 18
+                                    radius: height / 2
+                                    color: isCurrSeason ? Theme.accent : (brSeasonMouse.containsMouse ? Theme.bgHover : Theme.bgCard)
+                                    border.color: isCurrSeason ? Theme.accentHover : Theme.borderDim
+                                    border.width: 1
+
+                                    Text {
+                                        id: brSeasonTxt
+                                        anchors.centerIn: parent
+                                        text: modelData.label + " (" + modelData.count + ")"
+                                        color: parent.isCurrSeason ? "#ffffff" : Theme.textSecondary
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        font.bold: parent.isCurrSeason
+                                    }
+
+                                    MouseArea {
+                                        id: brSeasonMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: if (backend) backend.setSelectedSeason(modelData.season)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Item {
                     id: viewStackContainer
                     Layout.fillWidth: true
@@ -1714,6 +1847,7 @@ Rectangle {
                         onVisibleChanged: if (visible) listViewportProbeTimer.restart()
                         onHeightChanged: if (visible) listViewportProbeTimer.restart()
                         onContentYChanged: {
+                            root.saveScrollForCurrentDir()
                             if (!fileListView.moving) {
                                 listViewportProbeTimer.restart()
                             } else {
@@ -1840,9 +1974,9 @@ Rectangle {
                                     spacing: 12
 
                                     Item {
-                                        readonly property bool hasVerticalPoster: rowContainer.isMovieRow && model.poster !== undefined && model.poster !== ""
-                                        implicitWidth: Math.round((hasVerticalPoster ? 70 : (rowContainer.isMovieRow ? 110 : (rowContainer.isMediaVideoRow ? 92 : 24))) * Theme.scaleFactor)
-                                        implicitHeight: Math.round((hasVerticalPoster ? 102 : (rowContainer.isMovieRow ? 76 : (rowContainer.isMediaVideoRow ? 54 : 24))) * Theme.scaleFactor)
+                                        readonly property bool hasVerticalPoster: (rowContainer.isMovieRow || rowContainer.isSeriesFolderWithPoster) && model.poster !== undefined && model.poster !== ""
+                                        implicitWidth: Math.round((hasVerticalPoster ? (rowContainer.isMovieRow ? 70 : 48) : (rowContainer.isMovieRow ? 110 : (rowContainer.isMediaVideoRow ? 92 : 24))) * Theme.scaleFactor)
+                                        implicitHeight: Math.round((hasVerticalPoster ? (rowContainer.isMovieRow ? 102 : 66) : (rowContainer.isMovieRow ? 76 : (rowContainer.isMediaVideoRow ? 54 : 24))) * Theme.scaleFactor)
 
                                         FolderPreviewIcon {
                                             anchors.fill: parent
@@ -1873,9 +2007,27 @@ Rectangle {
                                             }
                                         }
 
+                                        Rectangle {
+                                            anchors.fill: parent
+                                            visible: Boolean(model.is_missing_episode)
+                                            radius: Theme.radiusSmall
+                                            color: "#1b1d28"
+                                            border.color: "#3894a3b8"
+                                            border.width: 1
+
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "UNWATCHED"
+                                                color: "#94a3b8"
+                                                font.pixelSize: Math.round(7.5 * Theme.scaleFactor)
+                                                font.bold: true
+                                                font.letterSpacing: 1.1
+                                            }
+                                        }
+
                                         Text {
                                             anchors.centerIn: parent
-                                            visible: !model.is_dir && !listThumbFrame.visible
+                                            visible: !model.is_dir && !listThumbFrame.visible && !Boolean(model.is_missing_episode)
                                             text: model.icon
                                             font.pixelSize: Theme.fontSizeIcon
                                         }
@@ -1917,6 +2069,12 @@ Rectangle {
                                                 RowLayout {
                                                     Layout.fillWidth: true
                                                     spacing: 8
+
+                                                    Text {
+                                                        visible: Boolean(model.is_pinned)
+                                                        text: "📌"
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                    }
 
                                                     Text {
                                                         Layout.fillWidth: true
@@ -2262,6 +2420,7 @@ Rectangle {
                         onHeightChanged: if (visible) gridViewportProbeTimer.restart()
                         onWidthChanged: if (visible) gridViewportProbeTimer.restart()
                         onContentYChanged: {
+                            root.saveScrollForCurrentDir()
                             if (!fileGridView.moving) {
                                 gridViewportProbeTimer.restart()
                             } else {
@@ -2383,6 +2542,25 @@ Rectangle {
                                         Layout.fillWidth: true
                                         Layout.fillHeight: true
 
+                                        Rectangle {
+                                            visible: Boolean(model.is_pinned)
+                                            anchors.left: parent.left
+                                            anchors.top: parent.top
+                                            anchors.margins: 4
+                                            z: 30
+                                            width: Math.round(20 * Theme.scaleFactor)
+                                            height: Math.round(20 * Theme.scaleFactor)
+                                            radius: width / 2
+                                            color: "#cc18181f"
+                                            border.color: Theme.accent
+                                            border.width: 1
+                                            Text {
+                                                anchors.centerIn: parent
+                                                text: "📌"
+                                                font.pixelSize: Math.round(9 * Theme.scaleFactor)
+                                            }
+                                        }
+
                                         FolderPreviewIcon {
                                             visible: model.is_dir && !gridContainer.hasMoviePoster
                                             width: Math.min(parent.width * 0.88, parent.height * 0.96)
@@ -2477,14 +2655,17 @@ Rectangle {
                                             height: width * 1.12
                                             anchors.centerIn: parent
                                             radius: Theme.radiusMedium
-                                            color: Theme.bgSurface
-                                            border.color: Theme.borderDim
+                                            color: Boolean(model.is_missing_episode) ? "#1b1d28" : Theme.bgSurface
+                                            border.color: Boolean(model.is_missing_episode) ? "#4594a3b8" : Theme.borderDim
                                             border.width: 1
 
                                             Text {
                                                 anchors.centerIn: parent
-                                                text: model.icon
-                                                font.pixelSize: Math.round(32 * Theme.scaleFactor)
+                                                text: Boolean(model.is_missing_episode) ? "UNWATCHED" : model.icon
+                                                color: Boolean(model.is_missing_episode) ? "#94a3b8" : Theme.textPrimary
+                                                font.bold: Boolean(model.is_missing_episode)
+                                                font.pixelSize: Boolean(model.is_missing_episode) ? Math.round(9.5 * Theme.scaleFactor) : Math.round(32 * Theme.scaleFactor)
+                                                font.letterSpacing: Boolean(model.is_missing_episode) ? 1.4 : 0
                                             }
                                         }
                                     }

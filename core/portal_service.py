@@ -72,7 +72,8 @@ class SystemIntegrationBridge(QObject):
             return
         first = valid[0]
         parent_dir = first if os.path.isdir(first) else os.path.dirname(first)
-        self.backend.navigateTo(parent_dir)
+        self.backend.windowActivationRequested.emit()
+        self.backend.addTab(parent_dir)
         self.backend.selectMultiplePaths(valid)
 
     def _on_show_folders(self, uris: list):
@@ -81,7 +82,8 @@ class SystemIntegrationBridge(QObject):
         if not valid:
             return
         target = valid[0] if os.path.isdir(valid[0]) else os.path.dirname(valid[0])
-        self.backend.navigateTo(target)
+        self.backend.windowActivationRequested.emit()
+        self.backend.addTab(target)
 
     def _on_portal_picker(self, mode: str, filter_str: str, title: str, initial_dir: str, save_name: str):
         if initial_dir and os.path.isdir(initial_dir):

@@ -44,6 +44,11 @@ class ConfigManager:
         "jellyfin_user_id": "",
         "jellyfin_stream_mode": False,
         "show_series_posters": True,
+        "show_missing_airing_episodes": True,
+        "media_hub_scale_factor": 1.35,
+        "media_hub_transparent_blur": False,
+        "media_hub_3d_cards": True,
+        "media_hub_home_backdrop": True,
         "anonymous_mode": False,
         "mal_username": "",
         "mal_client_id": "",
@@ -51,6 +56,7 @@ class ConfigManager:
         "airing_links": {},
         "airing_local_eps": {},
         "airing_ignored_ids": [],
+        "airing_custom_ids": [],
         "notification_settings": {
             "master_enabled": True,
             "os_notifications_enabled": True,
@@ -144,7 +150,9 @@ class ConfigManager:
         ),
         "hidden_sidebar_paths": [],
         "folder_views": {},
+        "subfolder_cascade_views": {},
         "folder_visit_counts": {},
+        "pinned_items": {},
         "favorites": [],
         "saved_desktop_apps": [],
         "custom_automations": [],
@@ -395,6 +403,41 @@ class ConfigManager:
             self._progress[file_path] = prev
             self.save_progress()
 
+    def get_pinned_in_folder(self, folder_path: str) -> list:
+        if not folder_path:
+            return []
+        norm_dir = os.path.abspath(folder_path)
+        pinned_map = self.get("pinned_items", {}) or {}
+        raw = pinned_map.get(norm_dir, [])
+        return [os.path.abspath(p) for p in raw if p]
+
+    def is_item_pinned(self, item_path: str) -> bool:
+        if not item_path:
+            return False
+        norm_item = os.path.abspath(item_path)
+        parent_dir = os.path.dirname(norm_item)
+        return norm_item in self.get_pinned_in_folder(parent_dir)
+
+    def toggle_pin_item(self, item_path: str) -> bool:
+        if not item_path:
+            return False
+        norm_item = os.path.abspath(item_path)
+        parent_dir = os.path.dirname(norm_item)
+        pinned_map = dict(self.get("pinned_items", {}) or {})
+        cur_list = [os.path.abspath(p) for p in (pinned_map.get(parent_dir, []) or []) if p]
+        if norm_item in cur_list:
+            cur_list = [p for p in cur_list if p != norm_item]
+            is_now_pinned = False
+        else:
+            cur_list.append(norm_item)
+            is_now_pinned = True
+        if cur_list:
+            pinned_map[parent_dir] = cur_list
+        else:
+            pinned_map.pop(parent_dir, None)
+        self.set("pinned_items", pinned_map)
+        return is_now_pinned
+
     def get_folder_view(self, path_str: str):
         views = self._config.get("folder_views", {})
         return views.get(path_str, None)
@@ -421,16 +464,28 @@ class ConfigManager:
         self.set("folder_views", views)
 
     def apply_view_to_subfolders(self, root_path_str: str, view_mode: str, sort_by: str, sort_ascending: bool):
-        views = dict(self._config.get("folder_views", {}))
-        clean_root = root_path_str.rstrip(os.sep) + os.sep
-        views = {k: v for k, v in views.items() if not (k == root_path_str or k.startswith(clean_root))}
-        views[root_path_str] = {
+        norm_root = os.path.abspath(root_path_str)
+        clean_root = norm_root.rstrip(os.sep) + os.sep
+
+        # Remove explicit overrides strictly inside subfolders so they inherit this snapshot immediately
+        views = dict(self._config.get("folder_views", {}) or {})
+        views = {k: v for k, v in views.items() if not os.path.abspath(k).startswith(clean_root)}
+        views[norm_root] = {
             "view_mode": view_mode,
             "sort_by": sort_by,
-            "sort_ascending": sort_ascending,
-            "cascade": True
+            "sort_ascending": sort_ascending
         }
         self.set("folder_views", views)
+
+        # Store an independent cascade snapshot for all current & future subfolders under norm_root
+        cascades = dict(self._config.get("subfolder_cascade_views", {}) or {})
+        cascades = {k: v for k, v in cascades.items() if not os.path.abspath(k).startswith(clean_root)}
+        cascades[norm_root] = {
+            "view_mode": view_mode,
+            "sort_by": sort_by,
+            "sort_ascending": sort_ascending
+        }
+        self.set("subfolder_cascade_views", cascades)
 
     def get_cache_size_bytes(self):
         total = 0

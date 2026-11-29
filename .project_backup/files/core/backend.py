@@ -2207,7 +2207,7 @@ class MediaHubBuilderTask(QRunnable):
             per_lib_rows[row_id] = {
                 "id": row_id,
                 "title": f"Recently Added — {lib_name}",
-                "subtitle": f"Latest titles added to {lib_name}",
+                "subtitle": f"",
                 "items": lib_cards
             }
 
@@ -2234,15 +2234,17 @@ class MediaHubBuilderTask(QRunnable):
             else:
                 ep_nums = [x["ep_val"] for x in batch if x["ep_val"] is not None]
                 badge_s = self._compress_ep_ranges(ep_nums) if ep_nums else (f"{len(batch)} EP added" if len(batch) > 1 else "New EP added")
+                nice_added = badge_s[:-6] + " Added" if badge_s.endswith(" added") else badge_s
                 poster_p = first_ev["poster"]
                 show_title = first_ev["show_name"]
                 # Always navigate to the show's folder page when clicking a card in New Episodes
                 target_p = first_ev["show_path"]
                 if len(batch) == 1:
                     ep_b, _ = self.backend._parse_episode_info(first_ev["file_name"])
-                    ep_headline = f"Episode {ep_b.lstrip('0') or '1'}" if ep_b else Path(first_ev["file_name"]).stem
+                    ep_headline = f"EP {ep_b.lstrip('0') or '1'} Added" if ep_b else Path(first_ev["file_name"]).stem
                 else:
-                    ep_headline = f"{len(batch)} Episodes ({badge_s.replace(' added', '')})"
+                    ep_headline = nice_added
+                badge_s = nice_added
                 sub_d = show_title
 
             batch_watched = True
@@ -2307,26 +2309,26 @@ class MediaHubBuilderTask(QRunnable):
         row_map = {
             "continue_watching": {
                 "id": "continue_watching",
-                "title": "▶  Continue Watching",
-                "subtitle": "Resume in-progress episodes & movies (Synced with Jellyfin)",
+                "title": "Continue Watching",
+                "subtitle": "",
                 "items": continue_items
             },
             "recently_added": {
                 "id": "recently_added",
-                "title": "✨  New Episodes",
-                "subtitle": "Latest episode batches added to your media libraries",
+                "title": "New Episodes",
+                "subtitle": "",
                 "items": recently_added_items
             },
             "next_up": {
                 "id": "next_up",
-                "title": "⏭️  Next Up",
-                "subtitle": "Next unwatched episodes ready to play",
+                "title": "Next Up",
+                "subtitle": "",
                 "items": next_up_items
             },
             "airing": {
                 "id": "airing",
                 "title": "📡  Airing Weekly Tracker",
-                "subtitle": f"Live airing schedule & episode progress ({self.backend.airing_tracker.mal_username})",
+                "subtitle": f"",
                 "items": airing_items
             },
             **per_lib_rows
@@ -2389,6 +2391,7 @@ class FileManagerBackend(QObject):
     anonymousModeChanged = Signal()
     mediaHubDataChanged = Signal()
     mediaHubConfigChanged = Signal()
+    seasonStateChanged = Signal()
     clipboardChanged = Signal()
     renameConflictDetected = Signal(str, str, str)
     trashInfoChanged = Signal()
@@ -2407,6 +2410,7 @@ class FileManagerBackend(QObject):
     folderMediaSummaryChanged = Signal(str, dict)
     requestRefreshSignal = Signal()
     scrollToSelectionRequested = Signal()
+    directoryModelLoaded = Signal(str)
     defaultOpenRulesChanged = Signal()
     automationsChanged = Signal()
     privilegeElevationRequired = Signal(str, str)
@@ -2496,6 +2500,10 @@ class FileManagerBackend(QObject):
         self.config_mgr.set("anonymous_mode", False)
         self._media_hub_sections = []
         self._is_loading_media_hub = False
+        self._available_seasons = []
+        self._selected_season = -1
+        self._all_loaded_entries = []
+        self._all_loaded_context = ""
         self._is_loading_recent = False
         self._show_subtitles_in_media = False
         self._active_hdr_pids = set()
@@ -2704,6 +2712,105 @@ class FileManagerBackend(QObject):
             self.mediaHubConfigChanged.emit()
             self.toastMessage.emit(f"🎨 Media Hub theme set to '{clean_id.replace('_', ' ').title()}'")
 
+    @Property(float, notify=mediaHubConfigChanged)
+    def mediaHubScaleFactor(self) -> float:
+        return float(self.config_mgr.get("media_hub_scale_factor", 1.35) or 1.35)
+
+    @Slot(float)
+    def setMediaHubScaleFactor(self, val: float):
+        clamped = round(min(2.2, max(0.80, float(val))), 2)
+        if self.config_mgr.get("media_hub_scale_factor") != clamped:
+            self.config_mgr.set("media_hub_scale_factor", clamped)
+            self.mediaHubConfigChanged.emit()
+
+    @Property(bool, notify=mediaHubConfigChanged)
+    def mediaHubTransparentBlur(self) -> bool:
+        return bool(self.config_mgr.get("media_hub_transparent_blur", False))
+
+    @Slot(bool)
+    def setMediaHubTransparentBlur(self, enabled: bool):
+        if bool(self.config_mgr.get("media_hub_transparent_blur", False)) != bool(enabled):
+            self.config_mgr.set("media_hub_transparent_blur", bool(enabled))
+            self.mediaHubConfigChanged.emit()
+
+    @Property(bool, notify=mediaHubConfigChanged)
+    def mediaHub3dCards(self) -> bool:
+        return bool(self.config_mgr.get("media_hub_3d_cards", True))
+
+    @Slot(bool)
+    def setMediaHub3dCards(self, enabled: bool):
+        if bool(self.config_mgr.get("media_hub_3d_cards", True)) != bool(enabled):
+            self.config_mgr.set("media_hub_3d_cards", bool(enabled))
+            self.mediaHubConfigChanged.emit()
+
+    @Property(bool, notify=mediaHubConfigChanged)
+    def mediaHubHomeBackdrop(self) -> bool:
+        return bool(self.config_mgr.get("media_hub_home_backdrop", True))
+
+    @Slot(bool)
+    def setMediaHubHomeBackdrop(self, enabled: bool):
+        if bool(self.config_mgr.get("media_hub_home_backdrop", True)) != bool(enabled):
+            self.config_mgr.set("media_hub_home_backdrop", bool(enabled))
+            self.mediaHubConfigChanged.emit()
+
+    @Property(str, notify=mediaHubDataChanged)
+    def lastWatchedBackdrop(self) -> str:
+        best_path = ""
+        best_ts = -1.0
+        for fpath, pdata in list(self.config_mgr._progress.items()):
+            if not isinstance(pdata, dict) or not os.path.exists(fpath):
+                continue
+            ts = float(pdata.get("updated_at", 0.0) or 0.0)
+            if ts > best_ts and (float(pdata.get("position", 0.0) or 0.0) > 5.0 or pdata.get("watched", False)):
+                best_ts = ts
+                best_path = os.path.abspath(fpath)
+
+        if not best_path and self._media_hub_sections:
+            for sec in self._media_hub_sections:
+                if sec.get("id") in ("continue_watching", "next_up", "recently_added") and sec.get("items"):
+                    best_path = str(sec["items"][0].get("path") or "")
+                    break
+
+        if not best_path:
+            return ""
+
+        p_obj = Path(best_path)
+        candidates = [best_path]
+        if p_obj.is_file():
+            candidates.append(str(p_obj.parent))
+            if self.jf_bridge.is_season_folder_name(p_obj.parent.name):
+                candidates.append(str(p_obj.parent.parent))
+
+        for c_path in candidates:
+            jf_meta = self.jf_bridge.get_cached_item(c_path) or {}
+            bd = str(jf_meta.get("backdrop") or "")
+            if bd and os.path.exists(bd):
+                return bd
+            if self.jf_bridge.is_enabled and jf_meta.get("item_id"):
+                dl_bd = self.jf_bridge._ensure_backdrop_cached(
+                    str(jf_meta["item_id"]),
+                    fallback_series_id=str(jf_meta.get("SeriesId") or "")
+                )
+                if dl_bd and os.path.exists(dl_bd):
+                    jf_meta["backdrop"] = dl_bd
+                    self.jf_bridge._path_map[os.path.abspath(c_path)] = jf_meta
+                    return dl_bd
+
+        for c_path in candidates:
+            jf_meta = self.jf_bridge.get_cached_item(c_path) or {}
+            pst = str(jf_meta.get("poster") or "")
+            if pst and os.path.exists(pst):
+                return pst
+            if os.path.isdir(c_path):
+                cand_pst = self._resolve_folder_poster_candidate(c_path)
+                if cand_pst and os.path.exists(cand_pst):
+                    return cand_pst
+
+        thumb = self.thumb_mgr.get_existing_thumbnail(best_path)
+        if thumb and os.path.exists(thumb):
+            return thumb
+        return ""
+
     @Property(str, notify=themeColorChanged)
     def accentColor(self) -> str:
         return str(self.config_mgr.get("accent_color", "#0078d4") or "#0078d4")
@@ -2764,7 +2871,13 @@ class FileManagerBackend(QObject):
     @Slot()
     def quitApplicationCompletely(self):
         self.shutdownCleanup()
+        try:
+            self.thread_pool.clear()
+            self.dir_pool.clear()
+        except Exception:
+            pass
         QGuiApplication.quit()
+        os._exit(0)
 
     def _on_mounts_changed(self, _path: str = ""):
         self._last_drives_ts = 0.0
@@ -3989,6 +4102,68 @@ class FileManagerBackend(QObject):
             self.config_mgr.set("show_series_posters", bool(enabled))
             self.jellyfinConfigChanged.emit()
 
+    @Property(bool, notify=mediaHubConfigChanged)
+    def showMissingAiringEpisodes(self) -> bool:
+        return bool(self.config_mgr.get("show_missing_airing_episodes", True))
+
+    @Slot(bool)
+    def setShowMissingAiringEpisodes(self, enabled: bool):
+        if bool(self.config_mgr.get("show_missing_airing_episodes", True)) != bool(enabled):
+            self.config_mgr.set("show_missing_airing_episodes", bool(enabled))
+            self.mediaHubConfigChanged.emit()
+            self.refresh()
+
+    @Property(list, notify=seasonStateChanged)
+    def availableSeasons(self) -> list:
+        return self._available_seasons
+
+    @Property(int, notify=seasonStateChanged)
+    def selectedSeason(self) -> int:
+        return self._selected_season
+
+    @Slot(int)
+    def setSelectedSeason(self, season_num: int):
+        s_val = int(season_num)
+        if self._selected_season == s_val:
+            return
+        self._selected_season = s_val
+        self.seasonStateChanged.emit()
+        if self._all_loaded_entries and self._all_loaded_context == str(self._current_path):
+            filtered = self._filter_entries_by_season(self._all_loaded_entries, self._selected_season)
+            self.file_model.set_entries(filtered, context_key=self._all_loaded_context, force_reset=True)
+
+    def _filter_entries_by_season(self, entries: list, season_num: int) -> list:
+        if season_num < 0 or not self._available_seasons:
+            return list(entries)
+        out = []
+        for e in entries:
+            if e.get("is_dir"):
+                out.append(e)
+            else:
+                e_s = e.get("season_num", -1)
+                if e_s == season_num or e_s == -1:
+                    out.append(e)
+        return out
+
+    def _detect_season_number(self, filename: str, jf_meta: dict) -> int:
+        if jf_meta and jf_meta.get("season_number") is not None:
+            try:
+                return int(jf_meta["season_number"])
+            except Exception:
+                pass
+        return -1
+
+    def _find_airing_id_for_folder(self, folder_path: str) -> str:
+        norm_f = os.path.abspath(folder_path)
+        links = dict(self.config_mgr.get("airing_links", {}) or {})
+        for aid_str, l_path in links.items():
+            if not l_path:
+                continue
+            norm_l = os.path.abspath(l_path)
+            if norm_f == norm_l or norm_f.startswith(norm_l.rstrip(os.sep) + os.sep):
+                return str(aid_str)
+        return ""
+
     @Slot(bool, str, str, bool)
     def saveJellyfinConfig(self, enabled: bool, url: str, token: str, stream_mode: bool):
         self.config_mgr.set("jellyfin_enabled", bool(enabled))
@@ -4025,18 +4200,57 @@ class FileManagerBackend(QObject):
                 meta.get("rating"),
                 meta.get("poster", "")
             )
-            if self._selected_item.get("path") == fpath:
-                updated = dict(self._selected_item)
-                if meta.get("title"):
-                    updated["episode_title"] = meta["title"]
-                if meta.get("overview"):
-                    updated["overview"] = meta["overview"]
-                if meta.get("rating"):
-                    updated["rating"] = str(meta["rating"])
-                if meta.get("poster"):
-                    updated["poster"] = meta["poster"]
-                self._selected_item = updated
-                self.selectedItemChanged.emit()
+                if self._selected_item.get("path") == fpath:
+                    updated = dict(self._selected_item)
+                    if meta.get("title"):
+                        updated["episode_title"] = meta["title"]
+                    if meta.get("overview"):
+                        updated["overview"] = meta["overview"]
+                    if meta.get("rating"):
+                        updated["rating"] = str(meta["rating"])
+                    if meta.get("poster"):
+                        updated["poster"] = meta["poster"]
+                    self._selected_item = updated
+                    self.selectedItemChanged.emit()
+
+            # Re-evaluate seasons strictly from Jellyfin metadata once background sync finishes
+            if self._all_loaded_context == folder_path and self._all_loaded_entries:
+                in_lib, is_movie = self._check_path_in_media_library(folder_path)
+                if in_lib and not is_movie:
+                    season_counts = {}
+                    for e in self._all_loaded_entries:
+                        if e.get("is_dir"):
+                            continue
+                        p_str = e.get("path", "")
+                        m_info = meta_map.get(p_str) or self.jf_bridge.get_cached_item(p_str)
+                        sn = self._detect_season_number(e.get("name", ""), m_info)
+                        e["season_num"] = sn
+                        if sn >= 0:
+                            season_counts[sn] = season_counts.get(sn, 0) + 1
+
+                    if len(season_counts) > 1:
+                        new_seasons = [
+                            {"season": sn, "label": ("Specials" if sn == 0 else f"Season {sn}"), "count": season_counts[sn]}
+                            for sn in sorted(season_counts.keys())
+                        ]
+                        auto_season = self._selected_season if self._selected_season in season_counts else new_seasons[0]["season"]
+                        if self._selected_season not in season_counts:
+                            res_ep = self._find_resume_episode_in_folder(folder_path)
+                            if res_ep:
+                                for e in self._all_loaded_entries:
+                                    if e.get("path") == res_ep and int(e.get("season_num", -1)) in season_counts:
+                                        auto_season = int(e["season_num"])
+                                        break
+                        self._available_seasons = new_seasons
+                        self._selected_season = auto_season
+                        self.seasonStateChanged.emit()
+                        filtered = self._filter_entries_by_season(self._all_loaded_entries, self._selected_season)
+                        self.file_model.set_entries(filtered, context_key=folder_path)
+                    elif self._available_seasons or self._selected_season != -1:
+                        self._available_seasons = []
+                        self._selected_season = -1
+                        self.seasonStateChanged.emit()
+                        self.file_model.set_entries(list(self._all_loaded_entries), context_key=folder_path)
 
     def _on_mpv_progress_updated(self, file_path_str: str, pos: float, duration: float, is_done: bool):
         if self._anonymous_mode:
@@ -4239,19 +4453,25 @@ class FileManagerBackend(QObject):
                     cmd.append(f"--sub-file={auto_sub}")
                     loaded_initial_subs.add(auto_sub)
 
-            vids = list(ordered_videos)
-            if abs_clicked not in vids:
-                parent_d = os.path.dirname(abs_clicked)
-                try:
-                    siblings = [
-                        os.path.join(parent_d, fn)
-                        for fn in os.listdir(parent_d)
-                        if Path(fn).suffix.lower() in VIDEO_EXTS and not fn.startswith(".")
-                    ]
-                    siblings.sort(key=lambda p: [int(c) if c.isdecimal() else c for c in re.split(r'(\d+)', os.path.basename(p).lower())])
-                    vids = siblings if abs_clicked in siblings else [abs_clicked]
-                except Exception:
-                    vids = [abs_clicked]
+            _, is_movie_entity = self._check_path_in_media_library(abs_clicked)
+            jf_cached_entity = self.jf_bridge.get_cached_item(abs_clicked) or {}
+            if is_movie_entity or jf_cached_entity.get("item_type") == "Movie":
+                # Treat movies as independent standalone entities rather than sequential folder episodes
+                vids = [abs_clicked]
+            else:
+                vids = list(ordered_videos)
+                if abs_clicked not in vids:
+                    parent_d = os.path.dirname(abs_clicked)
+                    try:
+                        siblings = [
+                            os.path.join(parent_d, fn)
+                            for fn in os.listdir(parent_d)
+                            if Path(fn).suffix.lower() in VIDEO_EXTS and not fn.startswith(".")
+                        ]
+                        siblings.sort(key=lambda p: [int(c) if c.isdecimal() else c for c in re.split(r'(\d+)', os.path.basename(p).lower())])
+                        vids = siblings if abs_clicked in siblings else [abs_clicked]
+                    except Exception:
+                        vids = [abs_clicked]
 
             playlist_m3u_or_file, start_idx, stream_to_local = self.jf_bridge.build_playlist_for_folder(
                 abs_clicked,
@@ -5113,13 +5333,13 @@ class FileManagerBackend(QObject):
     def _apply_saved_view_for_path(self, target_key: str, default_view_override: str = None):
         """Restores the exact saved viewMode, sortBy, and sortAscending for target_key without polluting other folders."""
         fv = self.config_mgr.get_folder_view(target_key)
-        if not fv and target_key not in ("favorites://", "recent://", "trash://"):
-            views = self.config_mgr.get("folder_views", {})
+        if not fv and target_key not in ("favorites://", "recent://", "trash://", "mediahub://") and not target_key.startswith("analyzer://"):
+            cascades = self.config_mgr.get("subfolder_cascade_views", {}) or {}
             try:
-                for ancestor in Path(target_key).parents:
+                for ancestor in Path(os.path.abspath(target_key)).parents:
                     anc_str = str(ancestor)
-                    if anc_str in views and views[anc_str].get("cascade"):
-                        fv = views[anc_str]
+                    if anc_str in cascades:
+                        fv = cascades[anc_str]
                         break
             except Exception:
                 pass
@@ -5526,6 +5746,12 @@ class FileManagerBackend(QObject):
         if str(self._current_path) in ("recent://", "trash://", "favorites://", "mediahub://") or path_loaded != str(self._current_path):
             return
 
+        pinned_set = set(self.config_mgr.get_pinned_in_folder(path_loaded))
+        for e in entries:
+            e["is_pinned"] = os.path.abspath(e.get("path", "")) in pinned_set
+            e["is_missing_episode"] = False
+            e["season_num"] = -1
+
         in_lib, is_movie = self._check_path_in_media_library(path_loaded)
         is_episode_folder = (in_lib and not is_movie and self._is_predominantly_video_folder(entries))
 
@@ -5580,19 +5806,131 @@ class FileManagerBackend(QObject):
                     e["overview"] = cached_jf.get("overview", "")
                     e["rating"] = str(cached_jf.get("rating", "")) if cached_jf.get("rating") else ""
                     e["poster"] = cached_jf.get("poster", "")
+                if not e["is_dir"] and not is_movie:
+                    e["season_num"] = self._detect_season_number(e["name"], cached_jf)
+
+            # Apply AniList/MAL episode titles fallback and inject missing (aired but not downloaded) episodes for linked Airing shows
+            if is_episode_folder:
+                airing_aid = self._find_airing_id_for_folder(path_loaded)
+                if airing_aid:
+                    schedules = self.airing_tracker._load_json(self.airing_tracker.schedules_file)
+                    sched = schedules.get(airing_aid, {})
+                    if isinstance(sched, dict):
+                        ep_titles_map = sched.get("episode_titles") or {}
+                        if ep_titles_map:
+                            for e in entries:
+                                if not e["is_dir"] and not e.get("episode_title"):
+                                    _, ev = self._parse_episode_info(e["name"])
+                                    if ev is not None:
+                                        ek = str(int(ev)) if float(ev).is_integer() else str(ev)
+                                        if ek in ep_titles_map:
+                                            e["episode_title"] = ep_titles_map[ek]
+
+                        if self.showMissingAiringEpisodes and sched.get("status") == "currently_airing":
+                            next_ep = int(sched.get("next_ep", 0) or 0)
+                            latest_aired = max(0, next_ep - 1)
+                            if latest_aired > 0:
+                                present_ep_ints = set()
+                                max_season_seen = -1
+                                for e in entries:
+                                    if not e["is_dir"] and Path(e["name"]).suffix.lower() in VIDEO_EXTS:
+                                        _, ev = self._parse_episode_info(e["name"])
+                                        if ev is not None:
+                                            present_ep_ints.add(int(ev))
+                                        if e.get("season_num", -1) > max_season_seen:
+                                            max_season_seen = int(e["season_num"])
+                                for ep_i in range(1, latest_aired + 1):
+                                    if ep_i not in present_ep_ints:
+                                        ep_t_lbl = ep_titles_map.get(str(ep_i), "")
+                                        disp_missing_title = (
+                                            f"Episode {ep_i} — {ep_t_lbl} (Not Downloaded)"
+                                            if ep_t_lbl else f"Episode {ep_i} — Not Downloaded Yet"
+                                        )
+                                        entries.append({
+                                            "name": f"Episode {ep_i:02d} (Not Downloaded)",
+                                            "path": f"missing://{airing_aid}/{ep_i}",
+                                            "is_dir": False,
+                                            "size": "Not Downloaded",
+                                            "modified": "Aired",
+                                            "created": "",
+                                            "icon": "📡",
+                                            "type": "Video",
+                                            "raw_size": 0,
+                                            "raw_mod": 0,
+                                            "raw_created": 0,
+                                            "thumb": "",
+                                            "folder_previews": [],
+                                            "episode_num": f"{ep_i:02d}",
+                                            "progress": 0.0,
+                                            "is_watched": False,
+                                            "is_new": True,
+                                            "is_movie_item": False,
+                                            "is_hdr": False,
+                                            "episode_title": disp_missing_title,
+                                            "overview": "This episode has already aired but is not downloaded in your local folder yet.",
+                                            "rating": "",
+                                            "poster": "",
+                                            "is_pinned": False,
+                                            "is_missing_episode": True,
+                                            "season_num": max_season_seen
+                                        })
+                                entries.sort(key=lambda x: (
+                                    0 if x.get("is_pinned") else 1,
+                                    0 if x.get("is_dir") else 1,
+                                    float(x["episode_num"]) if (not x.get("is_dir") and x.get("episode_num") and x["episode_num"].replace(".", "", 1).isdigit()) else float("inf")
+                                ))
 
             if unprobed_hdr:
                 hdr_task = HdrBatchDetectorTask(unprobed_hdr, self.config_mgr, self.signals)
                 self.thread_pool.start(hdr_task)
 
             if self.jf_bridge.is_enabled:
-                jf_task = JellyfinFolderSyncTask(self.jf_bridge, path_loaded, list(entries), self.jf_signals)
+                jf_task = JellyfinFolderSyncTask(self.jf_bridge, path_loaded, [e for e in entries if not e.get("is_missing_episode")], self.jf_signals)
                 self.thread_pool.start(jf_task)
         else:
             self._sort_entries(entries)
 
+        # Build Seasons list (only seasons that have >= 1 episode; show selector only if > 1 season exists)
+        self._all_loaded_entries = list(entries)
+        self._all_loaded_context = path_loaded
+        season_counts = {}
+        if in_lib and not is_movie:
+            for e in entries:
+                if not e.get("is_dir"):
+                    sn = int(e.get("season_num", -1))
+                    if sn >= 0:
+                        season_counts[sn] = season_counts.get(sn, 0) + 1
+
+        if len(season_counts) > 1:
+            new_seasons = [
+                {"season": sn, "label": ("Specials" if sn == 0 else f"Season {sn}"), "count": season_counts[sn]}
+                for sn in sorted(season_counts.keys())
+            ]
+            # Auto-select the season containing the user's current resume/in-progress episode
+            auto_season = new_seasons[0]["season"]
+            if self._selected_season in season_counts and self.file_model._current_context_key == path_loaded:
+                auto_season = self._selected_season
+            else:
+                res_ep = self._find_resume_episode_in_folder(path_loaded)
+                if res_ep:
+                    for e in entries:
+                        if e.get("path") == res_ep and int(e.get("season_num", -1)) in season_counts:
+                            auto_season = int(e["season_num"])
+                            break
+            self._available_seasons = new_seasons
+            self._selected_season = auto_season
+            self.seasonStateChanged.emit()
+            display_entries = self._filter_entries_by_season(entries, self._selected_season)
+        else:
+            if self._available_seasons or self._selected_season != -1:
+                self._available_seasons = []
+                self._selected_season = -1
+                self.seasonStateChanged.emit()
+            display_entries = entries
+
         is_same_dir = (self.file_model._current_context_key == path_loaded)
-        self.file_model.set_entries(entries, context_key=path_loaded)
+        self.file_model.set_entries(display_entries, context_key=path_loaded)
+        self.directoryModelLoaded.emit(path_loaded)
 
         if self._pending_highlight_paths:
             to_sel = [p for p in self._pending_highlight_paths if self.file_model.get_row_for_path(p) >= 0]
@@ -5742,7 +6080,11 @@ class FileManagerBackend(QObject):
         else:
             files = sorted([e for e in entries if not e["is_dir"]], key=base_key, reverse=rev)
 
-        combined = dirs + files
+        pinned_dirs = [e for e in dirs if e.get("is_pinned", False)]
+        unpinned_dirs = [e for e in dirs if not e.get("is_pinned", False)]
+        pinned_files = [e for e in files if e.get("is_pinned", False)]
+        unpinned_files = [e for e in files if not e.get("is_pinned", False)]
+        combined = pinned_dirs + pinned_files + unpinned_dirs + unpinned_files
 
         # Windows Explorer style: Keep newly extracted items temporarily at the very bottom of the current folder!
         if self._recent_extracted_paths and str(self._current_path) == self._recent_extracted_dir:
@@ -5916,17 +6258,34 @@ class FileManagerBackend(QObject):
         items_out = []
         now_ts = time.time()
 
+        # Combine MAL tracked anime + locally added custom AniList works
+        combined_sources = []
         for aid, udata in user_items.items():
-            aid_str = str(aid)
+            combined_sources.append((str(aid), udata, False))
+
+        custom_al_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip()]
+        for cid in custom_al_ids:
+            ckey = f"al_{cid}"
+            c_sched = schedules.get(ckey, {})
+            combined_sources.append((ckey, {
+                "title": c_sched.get("title") or f"AniList #{cid}",
+                "status": "watching",
+                "airing_status": c_sched.get("status", "currently_airing"),
+                "score": c_sched.get("score", 0),
+                "total_episodes": c_sched.get("total_eps") or 0,
+                "updated_at": c_sched.get("last_sync", "")
+            }, True))
+
+        for aid_str, udata, is_custom_al in combined_sources:
             if aid_str.startswith("manga_") or aid_str in ignored_ids:
                 continue
-            if udata.get("status") not in ("watching", "plan_to_watch"):
+            if not is_custom_al and udata.get("status") not in ("watching", "plan_to_watch"):
                 continue
 
             sched = schedules.get(aid_str, {})
             if sched and sched.get("status") == "finished":
                 continue
-            if not sched and udata.get("airing_status", "currently_airing") != "currently_airing":
+            if not is_custom_al and not sched and udata.get("airing_status", "currently_airing") != "currently_airing":
                 continue
 
             title = str(sched.get("title") or udata.get("title") or f"Anime #{aid_str}")
@@ -6060,6 +6419,55 @@ class FileManagerBackend(QObject):
     def forceSyncAiringNow(self):
         self.toastMessage.emit("Syncing MAL & AniList Airing schedules in background...")
         self._trigger_background_airing_sync(force=True)
+
+    @Slot(result=list)
+    def getCustomAiringWorks(self) -> list:
+        custom_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip()]
+        schedules = self.airing_tracker._load_json(self.airing_tracker.schedules_file)
+        links = dict(self.config_mgr.get("airing_links", {}) or {})
+        out = []
+        for cid in custom_ids:
+            ckey = f"al_{cid}"
+            sc = schedules.get(ckey, {}) if isinstance(schedules.get(ckey), dict) else {}
+            out.append({
+                "id": cid,
+                "airing_id": ckey,
+                "title": str(sc.get("title") or f"AniList #{cid}"),
+                "poster": self.airing_tracker.get_cached_poster_path(ckey),
+                "next_ep": int(sc.get("next_ep", 0) or 0),
+                "status": str(sc.get("status") or "currently_airing"),
+                "linked_path": str(links.get(ckey, "") or ""),
+                "ep_titles_count": len(sc.get("episode_titles") or {})
+            })
+        return out
+
+    @Slot(str)
+    def addCustomAiringByAnilistId(self, raw_id_or_url: str):
+        clean_raw = str(raw_id_or_url or "").strip()
+        if not clean_raw:
+            return
+        self.toastMessage.emit("🔍 Fetching anime metadata & poster from AniList...")
+
+        def _add_worker():
+            ok, msg, _ = self.airing_tracker.add_custom_anilist_sync(clean_raw)
+            self.toastMessage.emit(msg)
+            if ok:
+                self.mediaHubConfigChanged.emit()
+                self.notificationSettingsChanged.emit()
+                self.signals.requestRefresh.emit()
+
+        self._run_bg_task(_add_worker)
+
+    @Slot(str)
+    def removeCustomAiringWork(self, airing_or_al_id: str):
+        if not airing_or_al_id:
+            return
+        if self.airing_tracker.remove_custom_anilist(airing_or_al_id):
+            self.mediaHubConfigChanged.emit()
+            self.notificationSettingsChanged.emit()
+            self.toastMessage.emit("🗑️ Removed custom AniList work from Airing Tracker")
+            if str(self._current_path) == "mediahub://":
+                self.refreshMediaHub()
 
     @Slot(str, int)
     def adjustAiringEpisode(self, airing_id: str, delta: int):
@@ -6216,6 +6624,31 @@ class FileManagerBackend(QObject):
                 "enabled": aid_str not in disabled_ids
             })
 
+        # Also include locally added custom AniList works in Notification Center
+        custom_al_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip()]
+        for cid in custom_al_ids:
+            ckey = f"al_{cid}"
+            if ckey in seen_ids or ckey in ignored_ids:
+                continue
+            sched = schedules.get(ckey, {})
+            if not isinstance(sched, dict):
+                continue
+            seen_ids.add(ckey)
+            title = str(sched.get("title") or f"AniList #{cid}")
+            poster = self.airing_tracker.get_cached_poster_path(ckey)
+            next_ep = int(sched.get("next_ep", 1) or 1)
+            next_ts = float(sched.get("next_air_timestamp", 0) or 0)
+            watched_eps = self.airing_tracker._compute_local_watched_eps(ckey, local_ep_overrides, links_map)
+            works.append({
+                "id": ckey,
+                "title": f"{title} [AniList]",
+                "poster": poster,
+                "next_ep": next_ep,
+                "next_ts": next_ts,
+                "watched_eps": watched_eps,
+                "enabled": ckey not in disabled_ids
+            })
+
         works.sort(key=lambda w: w["title"].lower())
         return works
 
@@ -6327,6 +6760,9 @@ class FileManagerBackend(QObject):
 
     @Slot(str)
     def openEntry(self, file_path_str: str):
+        if file_path_str.startswith("missing://"):
+            self.toastMessage.emit("📥 This aired episode is not downloaded locally yet")
+            return
         if file_path_str.startswith("airing://"):
             aid = file_path_str.replace("airing://", "").strip()
             links = dict(self.config_mgr.get("airing_links", {}) or {})
@@ -6645,6 +7081,45 @@ class FileManagerBackend(QObject):
         except Exception as e:
             self.toastMessage.emit(f"⚠️ Rename failed: {e}")
 
+    @Slot(str, result=bool)
+    def isItemPinned(self, file_path_str: str) -> bool:
+        if not file_path_str:
+            return False
+        return self.config_mgr.is_item_pinned(file_path_str)
+
+    @Slot(str)
+    def togglePinItem(self, file_path_str: str):
+        if not file_path_str:
+            return
+        targets = (
+            list(self._selected_paths)
+            if (file_path_str in self._selected_paths and len(self._selected_paths) > 1)
+            else [file_path_str]
+        )
+        pinned_cnt = 0
+        unpinned_cnt = 0
+        for tp in targets:
+            if not tp or not os.path.exists(tp):
+                continue
+            if self.config_mgr.toggle_pin_item(tp):
+                pinned_cnt += 1
+            else:
+                unpinned_cnt += 1
+        if pinned_cnt and not unpinned_cnt:
+            self.toastMessage.emit(f"📌 Pinned {pinned_cnt} item(s) to top")
+        elif unpinned_cnt and not pinned_cnt:
+            self.toastMessage.emit(f"📌 Unpinned {unpinned_cnt} item(s)")
+        else:
+            self.toastMessage.emit("📌 Updated pinned items")
+        self.refresh()
+
+    @Slot()
+    def dismissProgressCard(self):
+        self._is_compressing = False
+        self._compression_progress = 0.0
+        self._compression_status = ""
+        self.compressionProgressChanged.emit()
+
     @Slot()
     def undoLastAction(self):
         if not self._undo_stack:
@@ -6669,9 +7144,25 @@ class FileManagerBackend(QObject):
                     self.refresh()
             elif kind == "trash":
                 trashed_items = act.get("items") or []
-                for t_path in trashed_items:
-                    if os.path.exists(t_path):
-                        self.restoreFromTrash(t_path)
+                orig_paths = act.get("orig_paths") or []
+                resolved_trash = [p for p in trashed_items if p and os.path.exists(p)]
+                if not resolved_trash and orig_paths:
+                    orig_set = {os.path.abspath(op) for op in orig_paths}
+                    for t_dir in self._get_all_trash_dirs():
+                        try:
+                            with os.scandir(t_dir) as it:
+                                for entry in it:
+                                    op_found, _ = self._resolve_trashinfo_for_file(entry.path)
+                                    if op_found and os.path.abspath(op_found) in orig_set:
+                                        resolved_trash.append(entry.path)
+                        except OSError:
+                            pass
+                if resolved_trash:
+                    for t_path in resolved_trash:
+                        if os.path.exists(t_path):
+                            self.restoreFromTrash(t_path)
+                else:
+                    self.toastMessage.emit("⚠️ Trashed item(s) no longer found in Trash")
         except Exception as e:
             self.toastMessage.emit(f"⚠️ Undo failed: {e}")
 
@@ -6851,17 +7342,100 @@ class FileManagerBackend(QObject):
                     target = self._get_unique_path(dest_dir, src.stem, src.suffix)
 
             def _transfer_worker():
+                action_verb = "Moving" if operation == "move" else "Copying"
+                start_ts = time.time()
+                last_emit_ts = 0.0
+
+                def _emit_prog(copied_b: int, total_b: int, cur_name: str):
+                    nonlocal last_emit_ts
+                    now_t = time.time()
+                    if (now_t - last_emit_ts) < 0.08 and copied_b < total_b:
+                        return
+                    last_emit_ts = now_t
+                    elapsed = max(0.05, now_t - start_ts)
+                    speed_bps = copied_b / elapsed
+                    ratio = min(0.99, max(0.01, copied_b / max(1, total_b)))
+                    status_msg = (
+                        f"{action_verb} {cur_name} • "
+                        f"{self._format_size(copied_b)} / {self._format_size(total_b)} "
+                        f"({self._format_size(speed_bps)}/s)"
+                    )
+                    self.signals.archiveProgress.emit(ratio, status_msg)
+
+                def _calc_total_bytes(p_item: Path) -> int:
+                    if p_item.is_symlink() or p_item.is_file():
+                        try:
+                            return max(0, int(p_item.stat().st_size))
+                        except OSError:
+                            return 0
+                    tot = 0
+                    for r_dir, _, f_names in os.walk(str(p_item), followlinks=False):
+                        for fn in f_names:
+                            fp = os.path.join(r_dir, fn)
+                            if not os.path.islink(fp):
+                                try:
+                                    tot += max(0, int(os.path.getsize(fp)))
+                                except OSError:
+                                    pass
+                    return tot
+
+                def _copy_file_chunked(src_f: Path, dst_f: Path, copied_ref: list, total_b: int):
+                    if src_f.is_symlink():
+                        os.symlink(os.readlink(str(src_f)), str(dst_f))
+                        return
+                    buf_size = 1024 * 1024
+                    with open(str(src_f), "rb") as rf, open(str(dst_f), "wb") as wf:
+                        while True:
+                            chunk = rf.read(buf_size)
+                            if not chunk:
+                                break
+                            wf.write(chunk)
+                            copied_ref[0] += len(chunk)
+                            _emit_prog(copied_ref[0], total_b, src_f.name)
+                    try:
+                        shutil.copystat(str(src_f), str(dst_f))
+                    except OSError:
+                        pass
+
+                def _copy_path_with_progress(src_p: Path, dst_p: Path):
+                    total_b = _calc_total_bytes(src_p)
+                    copied_ref = [0]
+                    _emit_prog(0, total_b, src_p.name)
+                    if src_p.is_symlink() or src_p.is_file():
+                        _copy_file_chunked(src_p, dst_p, copied_ref, total_b)
+                    elif src_p.is_dir():
+                        dst_p.mkdir(parents=True, exist_ok=True)
+                        for r_dir, d_names, f_names in os.walk(str(src_p), followlinks=False):
+                            rel = os.path.relpath(r_dir, str(src_p))
+                            cur_dst_dir = dst_p if rel == "." else (dst_p / rel)
+                            cur_dst_dir.mkdir(parents=True, exist_ok=True)
+                            for dn in d_names:
+                                src_sub = Path(r_dir) / dn
+                                dst_sub = cur_dst_dir / dn
+                                if src_sub.is_symlink():
+                                    os.symlink(os.readlink(str(src_sub)), str(dst_sub))
+                                else:
+                                    dst_sub.mkdir(parents=True, exist_ok=True)
+                            for fn in f_names:
+                                _copy_file_chunked(Path(r_dir) / fn, cur_dst_dir / fn, copied_ref, total_b)
+                        try:
+                            shutil.copystat(str(src_p), str(dst_p))
+                        except OSError:
+                            pass
+
                 try:
-                    self.signals.archiveProgress.emit(0.35, f"{'Moving' if operation == 'move' else 'Copying'} {src.name}...")
+                    same_dev = self.isSameFilesystem(str(src), str(dest_dir))
                     if target.exists() and conflict_resolution == "replace" and not same_file:
                         staging = self._get_unique_path(dest_dir, f".find_tmp_{src.stem}", src.suffix)
-                        if operation == "move":
-                            shutil.move(str(src), str(staging))
+                        if operation == "move" and same_dev:
+                            os.rename(str(src), str(staging))
                         else:
-                            if src.is_dir():
-                                shutil.copytree(str(src), str(staging), symlinks=True)
-                            else:
-                                shutil.copy2(str(src), str(staging))
+                            _copy_path_with_progress(src, staging)
+                            if operation == "move":
+                                if src.is_dir() and not src.is_symlink():
+                                    shutil.rmtree(str(src))
+                                else:
+                                    src.unlink()
                         if target.is_dir() and not target.is_symlink():
                             shutil.rmtree(str(target))
                         else:
@@ -6869,17 +7443,21 @@ class FileManagerBackend(QObject):
                         os.replace(str(staging), str(target))
                     else:
                         if operation == "move":
-                            shutil.move(str(src), str(target))
+                            if same_dev:
+                                os.rename(str(src), str(target))
+                            else:
+                                _copy_path_with_progress(src, target)
+                                if src.is_dir() and not src.is_symlink():
+                                    shutil.rmtree(str(src))
+                                else:
+                                    src.unlink()
                             self._undo_stack.append({"type": "move", "src": str(src), "dst": str(target)})
                         elif operation == "copy":
-                            if src.is_dir():
-                                shutil.copytree(str(src), str(target), symlinks=True)
-                            else:
-                                shutil.copy2(str(src), str(target))
-                    self.signals.archiveFinished.emit(True, f"✔ {'Moved' if operation == 'move' else 'Copied'} {src.name}")
+                            _copy_path_with_progress(src, target)
+                    self.signals.archiveFinished.emit(True, f"✔ {'Moved' if operation == 'move' else 'Copied'} {src.name}", [str(target)])
                     self.signals.requestRefresh.emit()
                 except Exception as e:
-                    self.signals.archiveFinished.emit(False, f"⚠️ Transfer failed ({src.name}): {e}")
+                    self.signals.archiveFinished.emit(False, f"⚠️ Transfer failed ({src.name}): {e}", [])
 
             if operation == "move":
                 self.file_model.remove_paths_in_place([str(src)])
@@ -7811,6 +8389,8 @@ class FileManagerBackend(QObject):
 
         def _trash_worker():
             moved_count = 0
+            trashed_dest_paths = []
+            trashed_orig_paths = []
             from urllib.parse import quote
             for fp in valid_targets:
                 try:
@@ -7819,11 +8399,13 @@ class FileManagerBackend(QObject):
                         res = subprocess.run(["gio", "trash", fp], capture_output=True, timeout=6.0)
                         if res.returncode == 0:
                             moved_count += 1
+                            trashed_orig_paths.append(fp)
                             continue
                     if shutil.which("trash-put"):
                         res = subprocess.run(["trash-put", fp], capture_output=True, timeout=6.0)
                         if res.returncode == 0:
                             moved_count += 1
+                            trashed_orig_paths.append(fp)
                             continue
 
                     xdg_data = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
@@ -7844,13 +8426,20 @@ class FileManagerBackend(QObject):
                     info_file.write_text(info_content, encoding="utf-8")
                     shutil.move(str(src), str(dest))
                     moved_count += 1
+                    trashed_dest_paths.append(str(dest))
+                    trashed_orig_paths.append(fp)
                 except Exception as e:
                     self.toastMessage.emit(f"⚠️ Failed to trash '{Path(fp).name}': {e}")
 
             if moved_count > 0:
+                self._undo_stack.append({
+                    "type": "trash",
+                    "items": trashed_dest_paths,
+                    "orig_paths": trashed_orig_paths
+                })
                 self.config_mgr.clean_cache()
                 self.cacheSizeChanged.emit()
-                self.toastMessage.emit(f"🗑️ Moved {moved_count} item{'s' if moved_count > 1 else ''} to Trash")
+                self.toastMessage.emit(f"🗑️ Moved {moved_count} item{'s' if moved_count > 1 else ''} to Trash (Ctrl+Z to Undo)")
                 self.signals.requestRefresh.emit()
 
         self.file_model.remove_paths_in_place(valid_targets)

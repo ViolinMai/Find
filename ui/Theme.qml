@@ -38,19 +38,24 @@ QtObject {
     readonly property int fontSizeTitle: Math.round(15 * scaleFactor)
     readonly property int fontSizeIcon: Math.round(17 * scaleFactor)
 
-    // Dedicated Media Hub Theme Palette (Only affects Media Hub / --mh)
+    // Dedicated Media Hub Scale & Theme Palette (Only affects Media Hub / --mh)
+    readonly property real mhScaleFactor: (typeof backend !== "undefined" && backend && backend.mediaHubScaleFactor) ? backend.mediaHubScaleFactor : scaleFactor
+    readonly property bool mhTransparent: (typeof backend !== "undefined" && backend && backend.mediaHubTransparentBlur !== undefined) ? backend.mediaHubTransparentBlur : false
     readonly property string mhThemeId: (typeof backend !== "undefined" && backend && backend.mediaHubTheme) ? backend.mediaHubTheme : "obsidian"
-    readonly property color mhBgBase: {
+    readonly property color mhSolidBgBase: {
         switch (mhThemeId) {
             case "oled": return "#000000"
             case "crimson": return "#12080b"
             case "violet": return "#0d0917"
             case "emerald": return "#071310"
             case "ocean": return "#071018"
-            case "match_app": return bgBase
+            case "match_app": return "#18181c"
             default: return "#0b0d13"
         }
     }
+    readonly property color mhBgBase: mhTransparent
+        ? Qt.rgba(mhSolidBgBase.r, mhSolidBgBase.g, mhSolidBgBase.b, 0.72)
+        : mhSolidBgBase
     readonly property color mhBgCard: {
         switch (mhThemeId) {
             case "oled": return "#0f0f12"

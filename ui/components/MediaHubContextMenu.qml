@@ -122,7 +122,16 @@ StyledMenu {
     }
 
     StyledMenuItem {
-        visible: root.isAiringItem
+        visible: root.isAiringItem && root.airingId.startsWith("al_")
+        iconGlyph: "🗑️"
+        text: "Remove Custom AniList Work"
+        isDanger: true
+        font.bold: true
+        onTriggered: if (backend) backend.removeCustomAiringWork(root.airingId)
+    }
+
+    StyledMenuItem {
+        visible: root.isAiringItem && !root.airingId.startsWith("al_")
         iconGlyph: "🚫"
         text: "Ignore this from Airing"
         isDanger: true

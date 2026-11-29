@@ -124,13 +124,193 @@ class AiringTracker:
             return True
         if (now_ts - last_mal) >= 1800.0 or (now_ts - last_ani) >= 21600.0:
             return True
-        # Also check if any active schedule is missing its cached local poster file
-        schedules = self._load_json(self.schedules_file)
-        for aid, sdata in schedules.items():
-            if isinstance(sdata, dict) and sdata.get("status") == "currently_airing":
-                if sdata.get("image") and not self.get_cached_poster_path(str(aid)):
+            # Also check if any custom AniList ID is missing from schedules or missing its cached poster
+            schedules = self._load_json(self.schedules_file)
+            custom_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip()]
+            for cid in custom_ids:
+                ckey = f"al_{cid}"
+                if ckey not in schedules:
                     return True
-        return False
+            for aid, sdata in schedules.items():
+                if isinstance(sdata, dict) and sdata.get("status") == "currently_airing":
+                    if sdata.get("image") and not self.get_cached_poster_path(str(aid)):
+                        return True
+            return False
+
+        @staticmethod
+        def extract_anilist_id(raw_input: str) -> str:
+            s = str(raw_input or "").strip()
+            if not s:
+                return ""
+            m_url = re.search(r'anilist\.co/anime/(\d+)', s, flags=re.I)
+            if m_url:
+                return m_url.group(1)
+            m_num = re.search(r'\b(\d+)\b', s)
+            return m_num.group(1) if m_num else ""
+
+        def _extract_episode_titles_from_media(self, media: dict) -> dict:
+            ep_titles = {}
+            streaming_eps = media.get("streamingEpisodes") or []
+            for se in streaming_eps:
+                if not isinstance(se, dict):
+                    continue
+                raw_t = str(se.get("title") or "").strip()
+                if not raw_t:
+                    continue
+                m = re.match(r'^Episode\s*(\d+(?:\.\d)?)\s*(?:[-:–—]\s*(.*))?$', raw_t, flags=re.I)
+                if m:
+                    ep_key = m.group(1)
+                    ep_name = (m.group(2) or "").strip()
+                    if ep_name:
+                        ep_titles[ep_key] = ep_name
+
+            # Fallback to Jikan (MAL) episode titles if AniList streamingEpisodes is empty and idMal exists
+            mal_id = media.get("idMal")
+            if not ep_titles and mal_id:
+                try:
+                    j_res = self.session.get(
+                        f"https://api.jikan.moe/v4/anime/{int(mal_id)}/episodes",
+                        timeout=4.0
+                    )
+                    if j_res.status_code == 200:
+                        for ep in (j_res.json().get("data") or []):
+                            ep_id = ep.get("mal_id")
+                            ep_t = str(ep.get("title") or "").strip()
+                            if ep_id is not None and ep_t:
+                                ep_titles[str(int(ep_id))] = ep_t
+                except Exception:
+                    pass
+            return ep_titles
+
+        def _query_anilist_custom_by_id(self, al_id: int) -> dict:
+            anilist_url = "https://graphql.anilist.co"
+            query = """
+            query ($id: Int) {
+              Media (id: $id, type: ANIME) {
+                id
+                idMal
+                title { romaji english }
+                coverImage { extraLarge large }
+                status
+                episodes
+                averageScore
+                nextAiringEpisode { airingAt episode }
+                streamingEpisodes { title }
+              }
+            }
+            """
+            resp = self.session.post(
+                anilist_url,
+                json={"query": query, "variables": {"id": int(al_id)}},
+                timeout=6.0
+            )
+            if resp.status_code != 200:
+                return {}
+            return (resp.json().get("data") or {}).get("Media") or {}
+
+        def add_custom_anilist_sync(self, raw_id_or_url: str) -> tuple:
+            al_id_str = self.extract_anilist_id(raw_id_or_url)
+            if not al_id_str or not al_id_str.isdigit():
+                return False, "⚠️ Invalid AniList ID or URL.", ""
+            al_id = int(al_id_str)
+            ckey = f"al_{al_id}"
+            try:
+                media = self._query_anilist_custom_by_id(al_id)
+                if not media:
+                    return False, f"⚠️ Anime ID {al_id} not found on AniList.", ""
+
+                t_obj = media.get("title") or {}
+                title = str(t_obj.get("romaji") or t_obj.get("english") or f"AniList #{al_id}")
+                cov_obj = media.get("coverImage") or {}
+                cover_img = str(cov_obj.get("extraLarge") or cov_obj.get("large") or "")
+                next_data = media.get("nextAiringEpisode")
+                media_status = str(media.get("status") or "").upper()
+                avg_score = media.get("averageScore")
+                score_10 = round(float(avg_score) / 10.0, 1) if avg_score else 0
+
+                ep_titles = self._extract_episode_titles_from_media(media)
+
+                if next_data:
+                    st_val = "currently_airing"
+                    next_ts = int(next_data["airingAt"])
+                    next_ep = int(next_data["episode"])
+                elif media_status in ("RELEASING", "NOT_YET_RELEASED", "HIATUS"):
+                    st_val = "currently_airing"
+                    next_ts = 0
+                    next_ep = 1 if media_status == "NOT_YET_RELEASED" else 0
+                else:
+                    st_val = "finished"
+                    next_ts = 0
+                    next_ep = int(media.get("episodes") or 0)
+
+                schedules = self._load_json(self.schedules_file)
+                prev_entry = schedules.get(ckey, {}) if isinstance(schedules.get(ckey), dict) else {}
+                merged_titles = dict(prev_entry.get("episode_titles") or {})
+                merged_titles.update(ep_titles)
+
+                schedules[ckey] = {
+                    "title": title,
+                    "english_title": str(t_obj.get("english") or ""),
+                    "image": cover_img,
+                    "next_air_timestamp": next_ts,
+                    "next_ep": next_ep,
+                    "total_eps": media.get("episodes"),
+                    "status": st_val,
+                    "source": "anilist_custom",
+                    "anilist_id": al_id,
+                    "mal_id": media.get("idMal"),
+                    "score": score_10,
+                    "episode_titles": merged_titles,
+                    "last_sync": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                }
+                self._save_json(self.schedules_file, schedules)
+
+                if cover_img:
+                    self.ensure_poster_cached(ckey, cover_img)
+
+                custom_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip()]
+                if al_id_str not in custom_ids:
+                    custom_ids.append(al_id_str)
+                    self.config_mgr.set("airing_custom_ids", custom_ids)
+
+                return True, f"✔ Added '{title}' (AniList #{al_id}) to Airing Tracker", title
+            except Exception as e:
+                return False, f"⚠️ Failed to fetch AniList #{al_id}: {e}", ""
+
+        def remove_custom_anilist(self, raw_id: str) -> bool:
+            clean = str(raw_id or "").replace("airing://", "").replace("al_", "").strip()
+            if not clean:
+                return False
+            ckey = f"al_{clean}"
+
+            custom_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip() != clean]
+            self.config_mgr.set("airing_custom_ids", custom_ids)
+
+            schedules = self._load_json(self.schedules_file)
+            if ckey in schedules:
+                schedules.pop(ckey, None)
+                self._save_json(self.schedules_file, schedules)
+
+            links = dict(self.config_mgr.get("airing_links", {}) or {})
+            if ckey in links:
+                links.pop(ckey, None)
+                self.config_mgr.set("airing_links", links)
+
+            local_eps = dict(self.config_mgr.get("airing_local_eps", {}) or {})
+            if ckey in local_eps:
+                local_eps.pop(ckey, None)
+                self.config_mgr.set("airing_local_eps", local_eps)
+
+            ignored = [str(x) for x in (self.config_mgr.get("airing_ignored_ids", []) or []) if str(x) != ckey]
+            self.config_mgr.set("airing_ignored_ids", ignored)
+
+            poster_f = self.posters_dir / f"mal_{ckey}_rounded.png"
+            if poster_f.exists():
+                try:
+                    poster_f.unlink()
+                except OSError:
+                    pass
+            return True
 
     def sync_mal_cache_sync(self, force: bool = False) -> bool:
         """
@@ -316,7 +496,8 @@ class AiringTracker:
                 if adata.get("airing_status", "currently_airing") == "currently_airing" and str(aid) not in active_ids:
                     active_ids.append(str(aid))
 
-        missing_any = any(str(aid) not in schedules for aid in active_ids)
+        custom_ids = [str(x).strip() for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip().isdigit()]
+        missing_any = any(str(aid) not in schedules for aid in active_ids) or any(f"al_{cid}" not in schedules for cid in custom_ids)
         if not force and not missing_any and (now_ts - last_ani_sync) < 21600.0 and schedules:
             # Even if schedule sync is not due, ensure any missing poster files are downloaded once
             posters_downloaded = False
@@ -328,7 +509,7 @@ class AiringTracker:
                             posters_downloaded = True
             return posters_downloaded
 
-        if not active_ids:
+        if not active_ids and not custom_ids:
             return False
 
         anilist_url = "https://graphql.anilist.co"
@@ -387,6 +568,63 @@ class AiringTracker:
                         self.ensure_poster_cached(str(aid), cover_img)
                 elif resp.status_code == 429:
                     time.sleep(5.0)
+            except Exception:
+                pass
+            time.sleep(1.0)
+
+        # Sync locally added custom AniList works (by AniList Media ID)
+        for cid in custom_ids:
+            ckey = f"al_{cid}"
+            try:
+                media = self._query_anilist_custom_by_id(int(cid))
+                if not media:
+                    time.sleep(1.0)
+                    continue
+                t_obj = media.get("title") or {}
+                title = str(t_obj.get("romaji") or t_obj.get("english") or f"AniList #{cid}")
+                cov_obj = media.get("coverImage") or {}
+                cover_img = str(cov_obj.get("extraLarge") or cov_obj.get("large") or "")
+                next_data = media.get("nextAiringEpisode")
+                media_status = str(media.get("status") or "").upper()
+                avg_score = media.get("averageScore")
+                score_10 = round(float(avg_score) / 10.0, 1) if avg_score else 0
+
+                prev_entry = schedules.get(ckey, {}) if isinstance(schedules.get(ckey), dict) else {}
+                ep_titles = dict(prev_entry.get("episode_titles") or {})
+                ep_titles.update(self._extract_episode_titles_from_media(media))
+
+                if next_data:
+                    st_val = "currently_airing"
+                    next_ts = int(next_data["airingAt"])
+                    next_ep = int(next_data["episode"])
+                elif media_status in ("RELEASING", "NOT_YET_RELEASED", "HIATUS"):
+                    st_val = "currently_airing"
+                    next_ts = 0
+                    next_ep = int(prev_entry.get("next_ep") or (1 if media_status == "NOT_YET_RELEASED" else 0))
+                else:
+                    st_val = "finished"
+                    next_ts = 0
+                    next_ep = int(media.get("episodes") or prev_entry.get("next_ep") or 0)
+
+                schedules[ckey] = {
+                    **prev_entry,
+                    "title": title,
+                    "english_title": str(t_obj.get("english") or ""),
+                    "image": cover_img,
+                    "next_air_timestamp": next_ts,
+                    "next_ep": next_ep,
+                    "total_eps": media.get("episodes"),
+                    "status": st_val,
+                    "source": "anilist_custom",
+                    "anilist_id": int(cid),
+                    "mal_id": media.get("idMal"),
+                    "score": score_10,
+                    "episode_titles": ep_titles,
+                    "last_sync": datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+                }
+                updated_any = True
+                if cover_img:
+                    self.ensure_poster_cached(ckey, cover_img)
             except Exception:
                 pass
             time.sleep(1.0)
@@ -528,6 +766,7 @@ class AiringTracker:
         cache = self._load_json(self.cache_file)
         user_list = cache.get(self.mal_username, {})
         ignored_ids = set(str(x) for x in (self.config_mgr.get("airing_ignored_ids", []) or []))
+        custom_keys = {f"al_{str(x).strip()}" for x in (self.config_mgr.get("airing_custom_ids", []) or []) if str(x).strip()}
         local_ep_overrides = dict(self.config_mgr.get("airing_local_eps", {}) or {})
         links_map = dict(self.config_mgr.get("airing_links", {}) or {})
         state = self._load_json(self.state_file)
@@ -554,7 +793,10 @@ class AiringTracker:
                 continue
 
             anime_user_data = user_list.get(aid_str, {})
-            is_tracked = anime_user_data.get("status", "watching") in ("watching", "plan_to_watch")
+            if aid_str.startswith("al_") or data.get("source") == "anilist_custom":
+                is_tracked = aid_str in custom_keys
+            else:
+                is_tracked = anime_user_data.get("status", "watching") in ("watching", "plan_to_watch")
             if not is_tracked or aid_str in ignored_ids:
                 continue
 

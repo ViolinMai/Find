@@ -4630,34 +4630,57 @@ class FileManagerBackend(QObject):
                     if isinstance(scheds.get(airing_aid), dict):
                         airing_ep_titles = dict(scheds[airing_aid].get("episode_titles") or {})
 
-            pl_result = self.jf_bridge.build_playlist_for_folder(
+            playlist_m3u_or_file, start_idx, stream_to_local, sorted_vids_for_thumbs = self.jf_bridge.build_sorted_m3u8_playlist(
                 abs_clicked,
                 vids,
                 base_id=base_id,
                 airing_ep_titles=airing_ep_titles,
                 is_movie=is_movie_playback
             )
-            if isinstance(pl_result, tuple) and len(pl_result) == 3:
-                playlist_m3u_or_file, start_idx, stream_to_local = pl_result
-            else:
-                playlist_m3u_or_file, start_idx, stream_to_local = abs_clicked, 0, {}
             thumbs_manifest = ""
-            if not is_movie_playback and len(vids) > 1:
-                thumbs_manifest = self.jf_bridge.prepare_mpv_thumbs_manifest(vids, self.thumb_mgr, base_id)
+            if not is_movie_playback and len(sorted_vids_for_thumbs) > 1:
+                thumbs_manifest = self.jf_bridge.prepare_mpv_thumbs_manifest(
+                    sorted_vids_for_thumbs,
+                    self.thumb_mgr,
+                    base_id,
+                    airing_ep_titles=airing_ep_titles
+                )
                 if thumbs_manifest:
                     cmd.append(f"--script-opts-append=iosd-thumbs_manifest={thumbs_manifest}")
+
+            # Shared temporary sync log between Find and MPV
+            try:
+                xdg_c = os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
+                sync_log_p = Path(xdg_c) / "find" / "find_mpv_sync.log"
+                sync_log_p.parent.mkdir(parents=True, exist_ok=True)
+                with open(sync_log_p, "w", encoding="utf-8") as slf:
+                    slf.write(f"=== [{datetime.now().strftime('%H:%M:%S')}] [FIND] LAUNCH ===\n")
+                    slf.write(f"[FIND] clicked={abs_clicked}\n")
+                    slf.write(f"[FIND] is_movie={is_movie_playback} start_idx={start_idx} playlist={playlist_m3u_or_file}\n")
+                    slf.write(f"[FIND] thumbs_manifest={thumbs_manifest}\n")
+                    if thumbs_manifest and os.path.exists(thumbs_manifest):
+                        m_data = json.loads(Path(thumbs_manifest).read_text(encoding="utf-8"))
+                        slf.write(f"[FIND] manifest.series_name={m_data.get('series_name')} count={len(m_data.get('episodes', []))}\n")
+                        for ep_item in m_data.get("episodes", []):
+                            slf.write(
+                                f"  -> idx={ep_item.get('index')} ep_num={ep_item.get('ep_num')} "
+                                f"header={ep_item.get('header')} | title={ep_item.get('title')} | path={os.path.basename(ep_item.get('path', ''))}\n"
+                            )
+            except Exception:
+                pass
 
             if str(playlist_m3u_or_file).endswith(".m3u8"):
                 cmd.append(f"--playlist={playlist_m3u_or_file}")
                 cmd.append(f"--playlist-start={start_idx}")
             else:
-                clean_single_title = self.jf_bridge.format_iosd_media_title(
-                    abs_clicked,
-                    airing_ep_titles=airing_ep_titles,
-                    is_movie=is_movie_playback
-                )
-                if clean_single_title:
-                    cmd.append(f"--force-media-title={clean_single_title}")
+                if is_movie_playback:
+                    clean_single_title = self.jf_bridge.format_iosd_media_title(
+                        abs_clicked,
+                        airing_ep_titles=airing_ep_titles,
+                        is_movie=True
+                    )
+                    if clean_single_title:
+                        cmd.append(f"--force-media-title={clean_single_title}")
                 if initial_pos > 5.0:
                     cmd.append(f"--start={initial_pos:.2f}")
                 cmd.append(playlist_m3u_or_file)

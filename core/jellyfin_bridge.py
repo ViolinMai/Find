@@ -1125,18 +1125,18 @@ class JellyfinBridge:
         if clicked_abs not in seen and os.path.isfile(clicked_abs):
             deduped.append(clicked_abs)
 
-        # Strictly sort series episodes by (Season Number, Episode Number, Natural Filename)
-        # so download order or Date Modified sorting NEVER scrambles MPV's Drawer or Next/Prev!
+        # Sort episodes primarily by Episode Number inside the same folder so mixed fansub season tags
+        # (e.g. S01E05 alongside S06E09 in the same folder) stay in exact episode order!
         if not is_movie and len(deduped) > 1:
             def _ep_sort_key(fp: str):
                 c_meta = self._path_map.get(fp, {})
                 p_sn, p_ep_f, _ = self.parse_season_episode(os.path.basename(fp))
-                sn = c_meta.get("season_number")
-                sn_val = int(sn) if sn is not None else (p_sn if p_sn is not None else 1)
                 ep = c_meta.get("index_number")
                 ep_val = float(ep) if ep is not None else (p_ep_f if p_ep_f is not None else float("inf"))
+                sn = c_meta.get("season_number")
+                sn_val = int(sn) if sn is not None else (p_sn if p_sn is not None else 1)
                 nat = [int(c) if c.isdecimal() else c for c in re.split(r'(\d+)', os.path.basename(fp).lower())]
-                return (sn_val, 0 if ep_val != float("inf") else 1, ep_val, nat)
+                return (0 if ep_val != float("inf") else 1, ep_val, sn_val, nat)
             deduped.sort(key=_ep_sort_key)
 
         try:
@@ -1179,26 +1179,20 @@ class JellyfinBridge:
         except OSError:
             pass
 
-            # Avoid m3u8 parser bugs when local filenames contain '#' or ';' by using standard .m3u or file:// URI
-            sanitized_lines = []
-            for ln in m3u_lines:
-                if ln.startswith("#") or ln.startswith(("http://", "https://", "file://")):
-                    sanitized_lines.append(ln)
-                else:
-                    sanitized_lines.append(Path(ln).as_uri())
-
+            # Keep raw local absolute paths in M3U8 (all start with '/' so never treated as '#' comments)
+            # so mpv & iosd get exact local paths without URL-encoding mismatches.
             m3u_name = f"{base_id or ('find_pl_' + str(int(time.time())))}.m3u8"
             m3u_path = str(rt_dir / m3u_name)
             try:
                 with open(m3u_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(sanitized_lines) + "\n")
+                    f.write("\n".join(m3u_lines) + "\n")
                 try:
                     os.chmod(m3u_path, 0o600)
                 except OSError:
                     pass
-                return m3u_path, start_idx, stream_to_local
+                return m3u_path, start_idx, stream_to_local, deduped
             except Exception:
-                return clicked_abs, 0, stream_to_local
+                return clicked_abs, 0, stream_to_local, deduped
 
 
     @staticmethod
@@ -1223,12 +1217,132 @@ class JellyfinBridge:
         except Exception:
             return False
 
-    def prepare_mpv_thumbs_manifest(self, ordered_local_files: list, thumb_mgr, base_id: str) -> str:
+    def build_sorted_m3u8_playlist(
+        self,
+        clicked_file: str,
+        raw_local_files: list,
+        base_id: str = "",
+        airing_ep_titles: dict = None,
+        is_movie: bool = False
+    ) -> tuple:
         """
-        Converts Find's already-cached episode thumbnails into lightweight 120x68 rounded BGRA files
-        for MPV's iosd Drawer & Next Episode pill (zero CPU overhead inside MPV Lua).
+        Clean, guaranteed-return playlist builder:
+        - Filters out actively downloading files (.aria2/.part/.tmp).
+        - Sorts episodes strictly by (Episode Number, Season Number, Natural Filename).
+        - Writes UTF-8 M3U8 with exact local paths and clean #EXTINF titles.
+        Returns (m3u_path_or_file, start_idx, stream_to_local, sorted_files).
         """
-        if not ordered_local_files or thumb_mgr is None:
+        clicked_abs = os.path.abspath(clicked_file)
+        deduped = []
+        seen = set()
+        for f in (raw_local_files or [clicked_abs]):
+            ap = os.path.abspath(f)
+            if ap in seen or not os.path.isfile(ap):
+                continue
+            if ap != clicked_abs and self._is_file_actively_downloading(ap):
+                continue
+            seen.add(ap)
+            deduped.append(ap)
+        if clicked_abs not in seen and os.path.isfile(clicked_abs):
+            deduped.append(clicked_abs)
+
+        if not is_movie and len(deduped) > 1:
+            def _ep_sort_key(fp: str):
+                c_meta = self._path_map.get(fp, {})
+                p_sn, p_ep_f, _ = self.parse_season_episode(os.path.basename(fp))
+                ep = c_meta.get("index_number")
+                ep_val = float(ep) if ep is not None else (p_ep_f if p_ep_f is not None else float("inf"))
+                sn = c_meta.get("season_number")
+                sn_val = int(sn) if sn is not None else (p_sn if p_sn is not None else 1)
+                nat = [int(c) if c.isdecimal() else c for c in re.split(r'(\d+)', os.path.basename(fp).lower())]
+                return (0 if ep_val != float("inf") else 1, ep_val, sn_val, nat)
+            deduped.sort(key=_ep_sort_key)
+
+        try:
+            start_idx = deduped.index(clicked_abs)
+        except ValueError:
+            deduped.insert(0, clicked_abs)
+            start_idx = 0
+
+        if is_movie or len(deduped) <= 1:
+            return clicked_abs, 0, {}, deduped
+
+        stream_to_local = {}
+        m3u_lines = ["#EXTM3U"]
+        use_http_stream = bool(self.is_enabled and self.stream_via_server and self._server_online)
+
+        for lp in deduped:
+            c_meta = self._path_map.get(lp, {})
+            iid = c_meta.get("item_id", "")
+            clean_extinf = self.format_iosd_media_title(lp, airing_ep_titles=airing_ep_titles, is_movie=False)
+            if clean_extinf:
+                m3u_lines.append(f"#EXTINF:-1,{clean_extinf}")
+            if use_http_stream and iid:
+                ms_id = c_meta.get("media_source_id", iid)
+                s_url = (
+                    f"{self.api_url}/Videos/{iid}/stream"
+                    f"?static=true&MediaSourceId={ms_id}&api_key={self.api_token}"
+                )
+                m3u_lines.append(s_url)
+                stream_to_local[s_url] = lp
+            else:
+                m3u_lines.append(lp)
+
+        xdg_run = os.environ.get("XDG_RUNTIME_DIR", "")
+        rt_dir = (Path(xdg_run) / "find") if (xdg_run and os.path.isdir(xdg_run)) else (Path("/tmp") / f"find_runtime_{os.getuid()}")
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        m3u_path = str(rt_dir / f"{base_id or ('find_pl_' + str(int(time.time())))}.m3u8")
+        try:
+            with open(m3u_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(m3u_lines) + "\n")
+            try:
+                os.chmod(m3u_path, 0o600)
+            except OSError:
+                pass
+            return m3u_path, start_idx, stream_to_local, deduped
+        except Exception:
+            return clicked_abs, 0, stream_to_local, deduped
+
+    @staticmethod
+    def _sanitize_episode_title(raw_title: str, series_name: str = "") -> str:
+        t = str(raw_title or "").strip()
+        if not t:
+            return ""
+        # Drop pure release-group tags like "[DKB Team]" or "(SubsPlease)"
+        if re.fullmatch(r'[\[\(][^\]\)]+[\]\)]', t):
+            return ""
+        # Handle raw scene-style dot names like "JoJos.Bizarre.Adventure.S06E07.Tusk.Part.1"
+        m_scene = re.search(r'[Ss]\d{1,2}[Ee]\d+(?:\.\d)?[\s\._\-]*(.*)$', t)
+        if m_scene:
+            tail = re.sub(r'[\._]+', ' ', m_scene.group(1)).strip(" -•:")
+            tail = re.sub(r'\b(?:\d{3,4}p|4K|WEB[\s\-]?DL|WEBRip|BluRay|x26[45]|HEVC|AV1|10bit|AAC.*|MULTi.*)\b', '', tail, flags=re.I).strip(" -•:")
+            t = tail
+        if not t:
+            return ""
+        if series_name and t.lower().startswith(series_name.lower()):
+            t = re.sub(r'^[\s\-\:•\.]+', '', t[len(series_name):]).strip()
+        t = re.sub(
+            r'^(?:[Ss]\d{1,2}[\s\._\-]*[Ee]\d+(?:\.\d)?|[Ee][Pp]?(?:isode)?\s*\d+(?:\.\d)?|#?\d+(?:\.\d)?)\s*[\-\:•\.]+\s*',
+            '',
+            t,
+            flags=re.I
+        ).strip()
+        if t.lower() == series_name.lower() or re.fullmatch(r'(?:ep(?:isode)?\s*)?\d+(?:\.\d)?', t, flags=re.I):
+            return ""
+        return t
+
+    def prepare_mpv_thumbs_manifest(
+        self,
+        ordered_local_files: list,
+        thumb_mgr,
+        base_id: str,
+        airing_ep_titles: dict = None
+    ) -> str:
+        """
+        Exports Find's exact episode order, series name, clean episode titles, and rounded BGRA thumbnails
+        into a single JSON manifest so MPV's iosd inherits everything directly from Find with 0ms lag.
+        """
+        if not ordered_local_files:
             return ""
         import hashlib
         xdg_run = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -1236,33 +1350,76 @@ class JellyfinBridge:
         thumbs_dir = rt_dir / "mpv_thumbs"
         thumbs_dir.mkdir(parents=True, exist_ok=True)
 
-        manifest = {"w": 120, "h": 68, "by_path": {}, "by_index": {}}
+        manifest = {
+            "w": 120,
+            "h": 68,
+            "series_name": "",
+            "episodes": [],
+            "by_path": {},
+            "by_index": {},
+        }
+
         for idx, lp in enumerate(ordered_local_files, 1):
             abs_p = os.path.abspath(lp)
-            src_thumb = thumb_mgr.get_existing_thumbnail(abs_p)
-            if not src_thumb or not os.path.isfile(src_thumb):
-                c_meta = self._path_map.get(abs_p, {})
-                src_thumb = str(c_meta.get("poster") or "")
-            if not src_thumb or not os.path.isfile(src_thumb):
-                continue
+            p_obj = Path(abs_p)
+            c_meta = self._path_map.get(abs_p, {})
 
-            h_key = hashlib.md5(f"{src_thumb}_120x68_r1".encode("utf-8")).hexdigest()
-            bgra_path = thumbs_dir / f"{h_key}.bgra"
-            if not (bgra_path.exists() and bgra_path.stat().st_size == 120 * 68 * 4):
-                if not self._write_rounded_bgra_thumb(src_thumb, bgra_path, 120, 68):
-                    continue
+            # Resolve Series Name, Episode Number, and Clean Episode Title from Find's metadata
+            parent_meta = self._path_map.get(str(p_obj.parent), {})
+            if not parent_meta and self.is_season_folder_name(p_obj.parent.name):
+                parent_meta = self._path_map.get(str(p_obj.parent.parent), {})
 
-            bgra_str = str(bgra_path)
-            manifest["by_path"][abs_p] = bgra_str
-            manifest["by_index"][str(idx)] = bgra_str
+            series_name = str(c_meta.get("series_name") or parent_meta.get("title") or "").strip()
+            if not series_name:
+                raw_dir = p_obj.parent.parent.name if self.is_season_folder_name(p_obj.parent.name) else p_obj.parent.name
+                series_name = self._clean_search_title(raw_dir, strip_season=True) or raw_dir
+            if series_name and not manifest["series_name"]:
+                manifest["series_name"] = series_name
 
-        if not manifest["by_path"]:
-            return ""
+            _, _, parsed_ep_s = self.parse_season_episode(p_obj.name)
+            jf_ep_idx = c_meta.get("index_number")
+            ep_str = str(int(jf_ep_idx)) if jf_ep_idx is not None else (parsed_ep_s or str(idx))
+
+            ep_title = str(c_meta.get("title") or "").strip()
+            if not ep_title and airing_ep_titles and ep_str:
+                ep_title = str(airing_ep_titles.get(ep_str) or "").strip()
+
+            ep_title = self._sanitize_episode_title(ep_title, series_name)
+
+            clean_title = ep_title if ep_title else f"Episode {ep_str}"
+            header_line = f"{series_name} • EP {ep_str}" if series_name else f"EP {ep_str}"
+
+            bgra_str = ""
+            if thumb_mgr is not None:
+                src_thumb = thumb_mgr.get_existing_thumbnail(abs_p)
+                if not src_thumb or not os.path.isfile(src_thumb):
+                    src_thumb = str(c_meta.get("poster") or "")
+                if src_thumb and os.path.isfile(src_thumb):
+                    h_key = hashlib.md5(f"{src_thumb}_120x68_r1".encode("utf-8")).hexdigest()
+                    bgra_path = thumbs_dir / f"{h_key}.bgra"
+                    if not (bgra_path.exists() and bgra_path.stat().st_size == 120 * 68 * 4):
+                        if self._write_rounded_bgra_thumb(src_thumb, bgra_path, 120, 68):
+                            bgra_str = str(bgra_path)
+                    else:
+                        bgra_str = str(bgra_path)
+
+            if bgra_str:
+                manifest["by_path"][abs_p] = bgra_str
+                manifest["by_index"][str(idx)] = bgra_str
+
+            manifest["episodes"].append({
+                "index": idx,
+                "path": abs_p,
+                "ep_num": ep_str,
+                "title": clean_title,
+                "header": header_line,
+                "thumb": bgra_str,
+            })
 
         manifest_path = rt_dir / f"{base_id}_thumbs.json"
         try:
             with open(manifest_path, "w", encoding="utf-8") as f:
-                json.dump(manifest, f)
+                json.dump(manifest, f, ensure_ascii=False)
             return str(manifest_path)
         except Exception:
             return ""

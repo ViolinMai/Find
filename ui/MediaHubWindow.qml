@@ -2054,7 +2054,27 @@ ApplicationWindow {
                                     Rectangle {
                                         visible: model.is_watched === true || (model.progress !== undefined && model.progress >= 0.90)
                                         anchors.fill: parent
-                                        color: "#8807080d"
+                                        color: "#9a07080d"
+
+                                        Rectangle {
+                                            anchors.centerIn: parent
+                                            implicitWidth: epWatchedBadgeTxt.implicitWidth + Math.round(12 * mhWindow.s)
+                                            implicitHeight: Math.round(20 * mhWindow.s)
+                                            radius: Math.round(5 * mhWindow.s)
+                                            color: Qt.rgba(Theme.mhAccent.r, Theme.mhAccent.g, Theme.mhAccent.b, 0.28)
+                                            border.color: Theme.mhAccent
+                                            border.width: 1
+
+                                            Text {
+                                                id: epWatchedBadgeTxt
+                                                anchors.centerIn: parent
+                                                text: "WATCHED"
+                                                color: "#ffffff"
+                                                font.pixelSize: Math.round(8 * mhWindow.s)
+                                                font.bold: true
+                                                font.letterSpacing: 1.4
+                                            }
+                                        }
                                     }
 
                                     Rectangle {

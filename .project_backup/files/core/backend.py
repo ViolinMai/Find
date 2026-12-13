@@ -4583,7 +4583,9 @@ class FileManagerBackend(QObject):
 
             _, is_movie_entity = self._check_path_in_media_library(abs_clicked)
             jf_cached_entity = self.jf_bridge.get_cached_item(abs_clicked) or {}
-            is_movie_playback = bool(is_movie_entity or jf_cached_entity.get("item_type") == "Movie")
+            parent_d_name = os.path.basename(os.path.dirname(abs_clicked)).lower()
+            is_movie_by_folder = any(k in parent_d_name for k in ("movie", "movies", "film", "films", "أفلام", "افلام"))
+            is_movie_playback = bool(is_movie_entity or is_movie_by_folder or jf_cached_entity.get("item_type") == "Movie")
             parent_d = os.path.dirname(abs_clicked)
 
             if is_movie_playback:
@@ -4635,15 +4637,44 @@ class FileManagerBackend(QObject):
                 airing_ep_titles=airing_ep_titles,
                 is_movie=is_movie_playback
             )
-            if isinstance(pl_result, tuple) and len(pl_result) == 3:
+            sorted_vids_for_thumbs = vids
+            if isinstance(pl_result, tuple) and len(pl_result) == 4:
+                playlist_m3u_or_file, start_idx, stream_to_local, sorted_vids_for_thumbs = pl_result
+            elif isinstance(pl_result, tuple) and len(pl_result) == 3:
                 playlist_m3u_or_file, start_idx, stream_to_local = pl_result
             else:
                 playlist_m3u_or_file, start_idx, stream_to_local = abs_clicked, 0, {}
             thumbs_manifest = ""
-            if not is_movie_playback and len(vids) > 1:
-                thumbs_manifest = self.jf_bridge.prepare_mpv_thumbs_manifest(vids, self.thumb_mgr, base_id)
+            if not is_movie_playback and len(sorted_vids_for_thumbs) > 1:
+                thumbs_manifest = self.jf_bridge.prepare_mpv_thumbs_manifest(
+                    sorted_vids_for_thumbs,
+                    self.thumb_mgr,
+                    base_id,
+                    airing_ep_titles=airing_ep_titles
+                )
                 if thumbs_manifest:
                     cmd.append(f"--script-opts-append=iosd-thumbs_manifest={thumbs_manifest}")
+
+            # Shared temporary sync log between Find and MPV
+            try:
+                xdg_c = os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
+                sync_log_p = Path(xdg_c) / "find" / "find_mpv_sync.log"
+                sync_log_p.parent.mkdir(parents=True, exist_ok=True)
+                with open(sync_log_p, "w", encoding="utf-8") as slf:
+                    slf.write(f"=== [{datetime.now().strftime('%H:%M:%S')}] [FIND] LAUNCH ===\n")
+                    slf.write(f"[FIND] clicked={abs_clicked}\n")
+                    slf.write(f"[FIND] is_movie={is_movie_playback} start_idx={start_idx} playlist={playlist_m3u_or_file}\n")
+                    slf.write(f"[FIND] thumbs_manifest={thumbs_manifest}\n")
+                    if thumbs_manifest and os.path.exists(thumbs_manifest):
+                        m_data = json.loads(Path(thumbs_manifest).read_text(encoding="utf-8"))
+                        slf.write(f"[FIND] manifest.series_name={m_data.get('series_name')} count={len(m_data.get('episodes', []))}\n")
+                        for ep_item in m_data.get("episodes", []):
+                            slf.write(
+                                f"  -> idx={ep_item.get('index')} ep_num={ep_item.get('ep_num')} "
+                                f"header={ep_item.get('header')} | title={ep_item.get('title')} | path={os.path.basename(ep_item.get('path', ''))}\n"
+                            )
+            except Exception:
+                pass
 
             if str(playlist_m3u_or_file).endswith(".m3u8"):
                 cmd.append(f"--playlist={playlist_m3u_or_file}")

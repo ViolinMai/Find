@@ -1,5 +1,6 @@
 {
   "modified": [
+    "core/jellyfin_bridge.py",
     "core/backend.py"
   ],
   "created": []

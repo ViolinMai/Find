@@ -286,6 +286,21 @@ def send_ipc_cmd(sock: socket.socket, cmd_list: list, req_id: int = 99):
         pass
 
 
+def get_loaded_external_subs(sock: socket.socket, fallback_dir: str) -> set:
+    loaded = set()
+    tracks = query_ipc(sock, "track-list", 6)
+    if not isinstance(tracks, list):
+        return loaded
+    for tr in tracks:
+        if isinstance(tr, dict) and tr.get("type") == "sub" and tr.get("external") is True:
+            ext_fn = tr.get("external-filename", "")
+            if ext_fn:
+                resolved = resolve_mpv_path(ext_fn, fallback_dir)
+                if resolved:
+                    loaded.add(resolved)
+    return loaded
+
+
 def detect_external_sub(sock: socket.socket, fallback_dir: str) -> str:
     tracks = query_ipc(sock, "track-list", 5)
     if not isinstance(tracks, list):
@@ -481,14 +496,16 @@ def run_daemon_loop():
 
                             all_prog = load_json_safe(progress_file)
                             saved_next = all_prog.get(resolved, {})
-                            loaded_subs = set()
+                            loaded_subs = get_loaded_external_subs(s, st["base_dir"])
                             if isinstance(saved_next, dict):
                                 next_sub = saved_next.get("ext_sub", "")
                                 if next_sub and os.path.exists(next_sub):
-                                    send_ipc_cmd(s, ["sub-add", next_sub, "select"], 10)
-                                    loaded_subs.add(os.path.abspath(next_sub))
-                                    st["last_sub"] = next_sub
-                            # Auto-attach any local external subtitle matching the switched episode's real filename!
+                                    abs_next_sub = os.path.abspath(next_sub)
+                                    if abs_next_sub not in loaded_subs:
+                                        send_ipc_cmd(s, ["sub-add", abs_next_sub, "select"], 10)
+                                        loaded_subs.add(abs_next_sub)
+                                    st["last_sub"] = abs_next_sub
+                            # Auto-attach any local external subtitle matching the switched episode's real filename (deduplicated)
                             for auto_sub in find_matching_external_subs(resolved):
                                 if auto_sub not in loaded_subs:
                                     sel_mode = "select" if not loaded_subs else "auto"
@@ -518,9 +535,12 @@ def run_daemon_loop():
                                     existing_ch = query_ipc(s, "chapter-list", 14)
                                     if not existing_ch:
                                         send_ipc_cmd(s, ["set_property", "chapter-list", jf_chapters], 15)
-                                # Attach matching local external subtitles before setting any custom title
-                                for idx_sub, auto_sub in enumerate(find_matching_external_subs(st["active_file"])):
-                                    send_ipc_cmd(s, ["sub-add", auto_sub, "select" if idx_sub == 0 else "auto"], 18)
+                                # Attach only external subtitles not already loaded via CLI --sub-file (prevents duplicates in iOSD)
+                                already_subs = get_loaded_external_subs(s, st["base_dir"])
+                                for auto_sub in find_matching_external_subs(st["active_file"]):
+                                    if auto_sub not in already_subs:
+                                        send_ipc_cmd(s, ["sub-add", auto_sub, "select" if not already_subs else "auto"], 18)
+                                        already_subs.add(auto_sub)
 
                             if not st["initial_seek_done"]:
                                 st["initial_seek_done"] = True
@@ -613,7 +633,7 @@ def run_daemon_loop():
                     if not active_hdr_sockets:
                         run_toggle_hdr("--off")
 
-            time.sleep(0.75)
+            time.sleep(0.25 if sessions else 0.75)
     finally:
         try:
             if pid_file.exists():

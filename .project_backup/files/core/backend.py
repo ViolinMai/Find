@@ -823,6 +823,20 @@ class MpvSessionMonitorTask(QRunnable):
             p = os.path.abspath(p)
         return p
 
+    def _get_loaded_external_subs(self, sock, fallback_dir: str) -> set:
+        loaded = set()
+        tracks = self._query_ipc_property(sock, "track-list", 6)
+        if not isinstance(tracks, list):
+            return loaded
+        for tr in tracks:
+            if isinstance(tr, dict) and tr.get("type") == "sub" and tr.get("external") is True:
+                ext_fn = tr.get("external-filename", "")
+                if ext_fn:
+                    resolved = self._resolve_active_path(ext_fn, fallback_dir)
+                    if resolved:
+                        loaded.add(resolved)
+        return loaded
+
     def _detect_active_external_sub(self, sock, fallback_dir: str) -> str:
         tracks = self._query_ipc_property(sock, "track-list", 5)
         if not isinstance(tracks, list):
@@ -883,14 +897,16 @@ class MpvSessionMonitorTask(QRunnable):
                             last_recorded_sub = ""
                             file_switch_ts = time.time()
 
-                            # Load saved subtitle and any matching external subtitles for the newly switched episode
+                            # Load saved subtitle and any matching external subtitles for the newly switched episode (deduplicated)
                             saved_next = self.get_progress_func(active_file) if callable(self.get_progress_func) else {}
-                            loaded_subs = set()
+                            loaded_subs = self._get_loaded_external_subs(s, base_dir)
                             next_sub = saved_next.get("ext_sub", "")
                             if next_sub and os.path.exists(next_sub):
-                                self._send_ipc_command(s, ["sub-add", next_sub, "select"], 10)
-                                loaded_subs.add(os.path.abspath(next_sub))
-                                last_recorded_sub = next_sub
+                                abs_next_sub = os.path.abspath(next_sub)
+                                if abs_next_sub not in loaded_subs:
+                                    self._send_ipc_command(s, ["sub-add", abs_next_sub, "select"], 10)
+                                    loaded_subs.add(abs_next_sub)
+                                last_recorded_sub = abs_next_sub
                             for auto_sub in find_matching_external_subs_for_video(active_file):
                                 if auto_sub not in loaded_subs:
                                     self._send_ipc_command(s, ["sub-add", auto_sub, "select" if not loaded_subs else "auto"], 10)
@@ -998,7 +1014,8 @@ class DirectoryLoaderTask(QRunnable):
         get_cached_hdr_func,
         thumb_mgr,
         folder_size_cache,
-        signals
+        signals,
+        mediahub_only_videos: bool = False
     ):
         super().__init__()
         self.target_path_str = target_path_str
@@ -1014,6 +1031,7 @@ class DirectoryLoaderTask(QRunnable):
         self.thumb_mgr = thumb_mgr
         self.folder_size_cache = folder_size_cache
         self.signals = signals
+        self.mediahub_only_videos = bool(mediahub_only_videos)
 
     def run(self):
         entries = []
@@ -1034,6 +1052,10 @@ class DirectoryLoaderTask(QRunnable):
                             is_dir = False
 
                         ext_lower = Path(entry.name).suffix.lower() if not is_dir else ""
+
+                        # In standalone MediaHub (--mh), strictly show only directories & video files (hides .part, .aria2, etc.)
+                        if self.mediahub_only_videos and not is_dir and ext_lower not in VIDEO_EXTS:
+                            continue
 
                         # Hide subtitle files automatically inside Media Library unless toggled with 'C'
                         if self.is_media_lib and not is_dir and not self.show_subtitles and ext_lower in SUBTITLE_EXTS:
@@ -1757,6 +1779,17 @@ class MediaHubBuilderTask(QRunnable):
 
         _, is_in_movie_dir = self.backend._check_path_in_media_library(target_path)
         jf_meta = self.backend.jf_bridge.get_cached_item(target_path)
+
+        # Ensure uncached show folders also fetch their official Jellyfin poster when running standalone --mh
+        if is_dir and self.backend.jf_bridge.is_enabled and (not jf_meta or not jf_meta.get("poster")):
+            try:
+                self.backend.jf_bridge.sync_directory_items_sync(
+                    str(p_obj.parent),
+                    [{"path": target_path, "name": p_obj.name, "is_dir": True}]
+                )
+                jf_meta = self.backend.jf_bridge.get_cached_item(target_path)
+            except Exception:
+                pass
 
         # Ensure movies & uncached items fetch their official Jellyfin vertical poster
         if not is_dir and self.backend.jf_bridge.is_enabled:
@@ -2624,10 +2657,14 @@ class FileManagerBackend(QObject):
             if bool(self.config_mgr.get("daemon_autostart", True)):
                 QThreadPool.globalInstance().start(self._ensure_media_daemon_running)
 
+            self._jf_poll_in_flight = False
+            self._jf_bg_scan_cursor = 0
             self.jf_auto_sync_timer = QTimer(self)
-            self.jf_auto_sync_timer.setInterval(25000)
+            self.jf_auto_sync_timer.setInterval(12000)
             self.jf_auto_sync_timer.timeout.connect(self._on_auto_jellyfin_poll)
             self.jf_auto_sync_timer.start()
+            if self._launched_as_mediahub:
+                QTimer.singleShot(1500, self._on_auto_jellyfin_poll)
 
             self.airing_timer = QTimer(self)
             self.airing_timer.setInterval(60000)
@@ -3185,6 +3222,20 @@ class FileManagerBackend(QObject):
             if not backdrop:
                 backdrop = resolved_poster
 
+            is_airing_show = False
+            total_airing_eps_str = ""
+            airing_aid = self._find_airing_id_for_folder(target_dir)
+            if airing_aid:
+                schedules = self.airing_tracker._load_json(self.airing_tracker.schedules_file)
+                sched = schedules.get(airing_aid, {})
+                if isinstance(sched, dict) and sched.get("status") == "currently_airing":
+                    is_airing_show = True
+                    tot_ep_raw = sched.get("total_eps")
+                    if not tot_ep_raw:
+                        cache_u = self.airing_tracker._load_json(self.airing_tracker.cache_file).get(self.airing_tracker.mal_username, {})
+                        tot_ep_raw = (cache_u.get(airing_aid) or {}).get("total_episodes")
+                    total_airing_eps_str = str(int(tot_ep_raw)) if (tot_ep_raw and int(tot_ep_raw) > 0) else "Unknown"
+
             res_summary = {
                 "title": disp_title,
                 "path": target_dir,
@@ -3198,7 +3249,9 @@ class FileManagerBackend(QObject):
                 "overview": disp_overview,
                 "poster": resolved_poster,
                 "backdrop": backdrop,
-                "resume": resume_info
+                "resume": resume_info,
+                "is_airing": is_airing_show,
+                "total_airing_eps": total_airing_eps_str
             }
             self.signals.folderMediaSummaryReady.emit(target_dir, res_summary)
 
@@ -3227,7 +3280,9 @@ class FileManagerBackend(QObject):
             "rating": str(jf_meta.get("rating", "")) if jf_meta.get("rating") else "",
             "overview": jf_meta.get("overview") or parent_meta.get("overview") or "",
             "poster": resolved_poster,
-            "resume": resume_info
+            "resume": resume_info,
+            "is_airing": False,
+            "total_airing_eps": ""
         }
 
     @Slot(str, result=dict)
@@ -4040,12 +4095,74 @@ class FileManagerBackend(QObject):
             self.refreshMediaHub()
 
     def _on_auto_jellyfin_poll(self):
-        """Periodically polls Jellyfin in the background so external changes appear automatically."""
+        """
+        Periodically polls Jellyfin in the background with low CPU overhead:
+        - On mediahub://, incrementally hydrates up to 8 works missing posters/metadata across libraries
+          and updates cards in-place so standalone --mh never needs Find to be opened first.
+        - Inside a media library folder, syncs the active directory's items.
+        """
         if self._anonymous_mode or not self.jf_bridge.is_enabled or not self.isMediaLibraryView:
             return
+        if getattr(self, "_jf_poll_in_flight", False):
+            return
+
         cur_p = str(self._current_path)
         if cur_p == "mediahub://":
+            self._jf_poll_in_flight = True
+
+            def _lightweight_hub_poll():
+                try:
+                    missing_batches = {}
+                    budget = 8
+                    libs = self.getMediaLibraries()
+                    for lib in libs:
+                        if budget <= 0:
+                            break
+                        lp = lib.get("path", "")
+                        is_mov = (lib.get("mode") == "movies")
+                        if not lp or not os.path.isdir(lp):
+                            continue
+                        try:
+                            with os.scandir(lp) as it:
+                                for entry in it:
+                                    if budget <= 0:
+                                        break
+                                    if entry.name.startswith("."):
+                                        continue
+                                    is_d = entry.is_dir(follow_symlinks=True)
+                                    if not is_d and Path(entry.name).suffix.lower() not in VIDEO_EXTS:
+                                        continue
+                                    abs_p = os.path.abspath(entry.path)
+                                    cached = self.jf_bridge.get_cached_item(abs_p)
+                                    needs_meta = (not cached) or (not cached.get("poster")) or (not cached.get("title"))
+                                    if needs_meta:
+                                        missing_batches.setdefault(lp, []).append({
+                                            "path": abs_p,
+                                            "name": entry.name,
+                                            "is_dir": is_d,
+                                            "is_movie_item": is_mov
+                                        })
+                                        budget -= 1
+                        except OSError:
+                            pass
+
+                    any_hydrated = False
+                    for folder_p, items_batch in missing_batches.items():
+                        res = self.jf_bridge.sync_directory_items_sync(folder_p, items_batch)
+                        if res:
+                            any_hydrated = True
+                            self.jf_signals.folderMetadataReady.emit(folder_p, res)
+
+                    if any_hydrated:
+                        self.signals.requestRefresh.emit()
+                except Exception:
+                    pass
+                finally:
+                    self._jf_poll_in_flight = False
+
+            self._run_bg_task(_lightweight_hub_poll)
             return
+
         if cur_p in ("recent://", "trash://", "favorites://") or not os.path.isdir(cur_p):
             return
         total = self.file_model.rowCount()
@@ -4054,11 +4171,22 @@ class FileManagerBackend(QObject):
         entries_snapshot = []
         for r in range(total):
             ent = self.file_model.get_entry_at(r)
-            if ent:
+            if ent and not ent.get("is_missing_episode"):
                 entries_snapshot.append(dict(ent))
         if entries_snapshot:
-            jf_task = JellyfinFolderSyncTask(self.jf_bridge, cur_p, entries_snapshot, self.jf_signals)
-            self.thread_pool.start(jf_task)
+            self._jf_poll_in_flight = True
+
+            def _folder_poll_worker():
+                try:
+                    results = self.jf_bridge.sync_directory_items_sync(cur_p, entries_snapshot)
+                    if results:
+                        self.jf_signals.folderMetadataReady.emit(cur_p, results)
+                except Exception:
+                    pass
+                finally:
+                    self._jf_poll_in_flight = False
+
+            self._run_bg_task(_folder_poll_worker)
 
     @Slot()
     def syncJellyfinAndRefresh(self):
@@ -4200,57 +4328,57 @@ class FileManagerBackend(QObject):
                 meta.get("rating"),
                 meta.get("poster", "")
             )
-                if self._selected_item.get("path") == fpath:
-                    updated = dict(self._selected_item)
-                    if meta.get("title"):
-                        updated["episode_title"] = meta["title"]
-                    if meta.get("overview"):
-                        updated["overview"] = meta["overview"]
-                    if meta.get("rating"):
-                        updated["rating"] = str(meta["rating"])
-                    if meta.get("poster"):
-                        updated["poster"] = meta["poster"]
-                    self._selected_item = updated
-                    self.selectedItemChanged.emit()
+            if self._selected_item.get("path") == fpath:
+                updated = dict(self._selected_item)
+                if meta.get("title"):
+                    updated["episode_title"] = meta["title"]
+                if meta.get("overview"):
+                    updated["overview"] = meta["overview"]
+                if meta.get("rating"):
+                    updated["rating"] = str(meta["rating"])
+                if meta.get("poster"):
+                    updated["poster"] = meta["poster"]
+                self._selected_item = updated
+                self.selectedItemChanged.emit()
 
-            # Re-evaluate seasons strictly from Jellyfin metadata once background sync finishes
-            if self._all_loaded_context == folder_path and self._all_loaded_entries:
-                in_lib, is_movie = self._check_path_in_media_library(folder_path)
-                if in_lib and not is_movie:
-                    season_counts = {}
-                    for e in self._all_loaded_entries:
-                        if e.get("is_dir"):
-                            continue
-                        p_str = e.get("path", "")
-                        m_info = meta_map.get(p_str) or self.jf_bridge.get_cached_item(p_str)
-                        sn = self._detect_season_number(e.get("name", ""), m_info)
-                        e["season_num"] = sn
-                        if sn >= 0:
-                            season_counts[sn] = season_counts.get(sn, 0) + 1
+        # Re-evaluate seasons strictly from Jellyfin metadata once background sync finishes
+        if self._all_loaded_context == folder_path and self._all_loaded_entries:
+            in_lib, is_movie = self._check_path_in_media_library(folder_path)
+            if in_lib and not is_movie:
+                season_counts = {}
+                for e in self._all_loaded_entries:
+                    if e.get("is_dir"):
+                        continue
+                    p_str = e.get("path", "")
+                    m_info = meta_map.get(p_str) or self.jf_bridge.get_cached_item(p_str)
+                    sn = self._detect_season_number(e.get("name", ""), m_info)
+                    e["season_num"] = sn
+                    if sn >= 0:
+                        season_counts[sn] = season_counts.get(sn, 0) + 1
 
-                    if len(season_counts) > 1:
-                        new_seasons = [
-                            {"season": sn, "label": ("Specials" if sn == 0 else f"Season {sn}"), "count": season_counts[sn]}
-                            for sn in sorted(season_counts.keys())
-                        ]
-                        auto_season = self._selected_season if self._selected_season in season_counts else new_seasons[0]["season"]
-                        if self._selected_season not in season_counts:
-                            res_ep = self._find_resume_episode_in_folder(folder_path)
-                            if res_ep:
-                                for e in self._all_loaded_entries:
-                                    if e.get("path") == res_ep and int(e.get("season_num", -1)) in season_counts:
-                                        auto_season = int(e["season_num"])
-                                        break
-                        self._available_seasons = new_seasons
-                        self._selected_season = auto_season
-                        self.seasonStateChanged.emit()
-                        filtered = self._filter_entries_by_season(self._all_loaded_entries, self._selected_season)
-                        self.file_model.set_entries(filtered, context_key=folder_path)
-                    elif self._available_seasons or self._selected_season != -1:
-                        self._available_seasons = []
-                        self._selected_season = -1
-                        self.seasonStateChanged.emit()
-                        self.file_model.set_entries(list(self._all_loaded_entries), context_key=folder_path)
+                if len(season_counts) > 1:
+                    new_seasons = [
+                        {"season": sn, "label": ("Specials" if sn == 0 else f"Season {sn}"), "count": season_counts[sn]}
+                        for sn in sorted(season_counts.keys())
+                    ]
+                    auto_season = self._selected_season if self._selected_season in season_counts else new_seasons[0]["season"]
+                    if self._selected_season not in season_counts:
+                        res_ep = self._find_resume_episode_in_folder(folder_path)
+                        if res_ep:
+                            for e in self._all_loaded_entries:
+                                if e.get("path") == res_ep and int(e.get("season_num", -1)) in season_counts:
+                                    auto_season = int(e["season_num"])
+                                    break
+                    self._available_seasons = new_seasons
+                    self._selected_season = auto_season
+                    self.seasonStateChanged.emit()
+                    filtered = self._filter_entries_by_season(self._all_loaded_entries, self._selected_season)
+                    self.file_model.set_entries(filtered, context_key=folder_path)
+                elif self._available_seasons or self._selected_season != -1:
+                    self._available_seasons = []
+                    self._selected_season = -1
+                    self.seasonStateChanged.emit()
+                    self.file_model.set_entries(list(self._all_loaded_entries), context_key=folder_path)
 
     def _on_mpv_progress_updated(self, file_path_str: str, pos: float, duration: float, is_done: bool):
         if self._anonymous_mode:
@@ -4455,33 +4583,79 @@ class FileManagerBackend(QObject):
 
             _, is_movie_entity = self._check_path_in_media_library(abs_clicked)
             jf_cached_entity = self.jf_bridge.get_cached_item(abs_clicked) or {}
-            if is_movie_entity or jf_cached_entity.get("item_type") == "Movie":
+            is_movie_playback = bool(is_movie_entity or jf_cached_entity.get("item_type") == "Movie")
+            parent_d = os.path.dirname(abs_clicked)
+
+            if is_movie_playback:
                 # Treat movies as independent standalone entities rather than sequential folder episodes
                 vids = [abs_clicked]
             else:
-                vids = list(ordered_videos)
-                if abs_clicked not in vids:
-                    parent_d = os.path.dirname(abs_clicked)
-                    try:
-                        siblings = [
-                            os.path.join(parent_d, fn)
-                            for fn in os.listdir(parent_d)
-                            if Path(fn).suffix.lower() in VIDEO_EXTS and not fn.startswith(".")
-                        ]
-                        siblings.sort(key=lambda p: [int(c) if c.isdecimal() else c for c in re.split(r'(\d+)', os.path.basename(p).lower())])
-                        vids = siblings if abs_clicked in siblings else [abs_clicked]
-                    except Exception:
-                        vids = [abs_clicked]
+                # Always discover real video files directly from parent_d so MPV never inherits stale/Date-Modified UI order
+                # or misses sibling episodes when launched from mediahub://!
+                try:
+                    vids = [
+                        os.path.abspath(os.path.join(parent_d, fn))
+                        for fn in os.listdir(parent_d)
+                        if not fn.startswith(".")
+                        and Path(fn).suffix.lower() in VIDEO_EXTS
+                        and os.path.isfile(os.path.join(parent_d, fn))
+                    ]
+                    if abs_clicked not in vids:
+                        vids.append(abs_clicked)
+                except Exception:
+                    vids = list(ordered_videos) if abs_clicked in ordered_videos else [abs_clicked]
 
-            playlist_m3u_or_file, start_idx, stream_to_local = self.jf_bridge.build_playlist_for_folder(
+                # If any episode in this folder is missing Jellyfin metadata, hydrate the entire folder in one fast call
+                # before writing the M3U8 playlist so iOSD gets exact titles & chapters on frame 0!
+                if self.jf_bridge.is_enabled and not self._anonymous_mode:
+                    uncached_vids = [
+                        {"path": vp, "name": os.path.basename(vp), "is_dir": False, "is_movie_item": False}
+                        for vp in vids
+                        if not self.jf_bridge.get_cached_item(vp)
+                    ]
+                    if uncached_vids:
+                        try:
+                            self.jf_bridge.sync_directory_items_sync(parent_d, uncached_vids)
+                        except Exception:
+                            pass
+
+            # Fetch AniList/Jikan episode titles fallback if this folder is linked in Airing Tracker
+            airing_ep_titles = {}
+            if not is_movie_playback:
+                airing_aid = self._find_airing_id_for_folder(parent_d)
+                if airing_aid:
+                    scheds = self.airing_tracker._load_json(self.airing_tracker.schedules_file)
+                    if isinstance(scheds.get(airing_aid), dict):
+                        airing_ep_titles = dict(scheds[airing_aid].get("episode_titles") or {})
+
+            pl_result = self.jf_bridge.build_playlist_for_folder(
                 abs_clicked,
                 vids,
-                base_id=base_id
+                base_id=base_id,
+                airing_ep_titles=airing_ep_titles,
+                is_movie=is_movie_playback
             )
+            if isinstance(pl_result, tuple) and len(pl_result) == 3:
+                playlist_m3u_or_file, start_idx, stream_to_local = pl_result
+            else:
+                playlist_m3u_or_file, start_idx, stream_to_local = abs_clicked, 0, {}
+            thumbs_manifest = ""
+            if not is_movie_playback and len(vids) > 1:
+                thumbs_manifest = self.jf_bridge.prepare_mpv_thumbs_manifest(vids, self.thumb_mgr, base_id)
+                if thumbs_manifest:
+                    cmd.append(f"--script-opts-append=iosd-thumbs_manifest={thumbs_manifest}")
+
             if str(playlist_m3u_or_file).endswith(".m3u8"):
                 cmd.append(f"--playlist={playlist_m3u_or_file}")
                 cmd.append(f"--playlist-start={start_idx}")
             else:
+                clean_single_title = self.jf_bridge.format_iosd_media_title(
+                    abs_clicked,
+                    airing_ep_titles=airing_ep_titles,
+                    is_movie=is_movie_playback
+                )
+                if clean_single_title:
+                    cmd.append(f"--force-media-title={clean_single_title}")
                 if initial_pos > 5.0:
                     cmd.append(f"--start={initial_pos:.2f}")
                 cmd.append(playlist_m3u_or_file)
@@ -4507,12 +4681,51 @@ class FileManagerBackend(QObject):
             except Exception:
                 pass
 
+            xdg_cache = os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))
+            log_dir = Path(xdg_cache) / "find"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            mpv_native_log = log_dir / "mpv_native.log"
+            launch_log = log_dir / "mpv_launch.log"
+
+            cmd_with_log = list(cmd)
+            cmd_with_log.insert(1, f"--log-file={mpv_native_log}")
+
+            try:
+                with open(launch_log, "a", encoding="utf-8") as lf:
+                    lf.write(f"\n=== [{datetime.now().isoformat()}] LAUNCH MPV ===\n")
+                    lf.write(f"Target: {abs_clicked}\n")
+                    lf.write(f"CMD: {' '.join(cmd_with_log)}\n")
+                    if str(playlist_m3u_or_file).endswith(".m3u8") and os.path.exists(playlist_m3u_or_file):
+                        lf.write("--- M3U8 CONTENT ---\n")
+                        lf.write(Path(playlist_m3u_or_file).read_text(encoding="utf-8", errors="replace"))
+                        lf.write("--------------------\n")
+                    if thumbs_manifest and os.path.exists(thumbs_manifest):
+                        lf.write(f"Thumbs Manifest: {thumbs_manifest}\n")
+            except Exception:
+                pass
+
             proc = subprocess.Popen(
-                cmd,
+                cmd_with_log,
                 start_new_session=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL
             )
+
+            def _watch_early_exit(p=proc, lpath=launch_log, nlog=mpv_native_log):
+                time.sleep(1.5)
+                rc = p.poll()
+                if rc is not None and rc != 0:
+                    try:
+                        with open(lpath, "a", encoding="utf-8") as lf:
+                            lf.write(f"!!! MPV CRASHED / EXITED EARLY WITH CODE {rc} !!!\n")
+                            if nlog.exists():
+                                lines = nlog.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]
+                                lf.write("\n".join(lines) + "\n")
+                    except Exception:
+                        pass
+                    self.toastMessage.emit(f"⚠️ MPV exited with code {rc} — check ~/.cache/find/mpv_native.log")
+
+            self._run_bg_task(_watch_early_exit)
 
             # Avoid duplicate MPV tracking when background media daemon is alive; run in-app monitor only as fallback
             if not self._is_daemon_process_alive():
@@ -5621,7 +5834,8 @@ class FileManagerBackend(QObject):
             self.config_mgr.get_cached_hdr,
             self.thumb_mgr,
             self._folder_size_cache,
-            self.signals
+            self.signals,
+            mediahub_only_videos=self._launched_as_mediahub
         )
         self.dir_pool.start(task)
 
@@ -6449,12 +6663,15 @@ class FileManagerBackend(QObject):
         self.toastMessage.emit("🔍 Fetching anime metadata & poster from AniList...")
 
         def _add_worker():
-            ok, msg, _ = self.airing_tracker.add_custom_anilist_sync(clean_raw)
-            self.toastMessage.emit(msg)
-            if ok:
-                self.mediaHubConfigChanged.emit()
-                self.notificationSettingsChanged.emit()
-                self.signals.requestRefresh.emit()
+            try:
+                ok, msg, _ = self.airing_tracker.add_custom_anilist_sync(clean_raw)
+                self.toastMessage.emit(msg)
+                if ok:
+                    self.mediaHubConfigChanged.emit()
+                    self.notificationSettingsChanged.emit()
+                    self.signals.requestRefresh.emit()
+            except Exception as e:
+                self.toastMessage.emit(f"⚠️ AniList tracker error: {e}")
 
         self._run_bg_task(_add_worker)
 

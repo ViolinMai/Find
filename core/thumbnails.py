@@ -1,13 +1,41 @@
 import os
+import time
 import hashlib
 import json
-import random
+import threading
 import tempfile
 import subprocess
 import shutil
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool
 from PIL import Image, ImageDraw, ImageChops
+
+_MANIFEST_LOCK = threading.Lock()
+_GEN_LOCKS_GUARD = threading.Lock()
+_GEN_KEY_LOCKS = {}
+
+
+def _get_key_lock(hash_key: str) -> threading.Lock:
+    with _GEN_LOCKS_GUARD:
+        lk = _GEN_KEY_LOCKS.get(hash_key)
+        if lk is None:
+            lk = threading.Lock()
+            _GEN_KEY_LOCKS[hash_key] = lk
+        return lk
+
+
+def _is_file_incomplete(file_path: str) -> bool:
+    """Strict guard: never generate thumbnails for actively downloading or tiny/corrupt files."""
+    for sidecar in (".aria2", ".part", ".crdownload", ".tmp", ".!qb"):
+        if os.path.exists(file_path + sidecar):
+            return True
+    try:
+        st = os.stat(file_path)
+        if st.st_size < 65536:  # < 64 KB
+            return True
+    except OSError:
+        return True
+    return False
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".m4v"}
@@ -67,18 +95,21 @@ def _apply_rounded_corners_to_file(img_path: Path, radius: int = 18):
 
 def _record_manifest_entry(cache_dir: Path, thumb_filename: str, src_path: str):
     manifest_path = cache_dir.parent / "thumb_manifest.json"
-    try:
-        data = {}
-        if manifest_path.exists():
-            with open(manifest_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        data[thumb_filename] = {"src": src_path}
-        tmp = manifest_path.with_suffix(".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f)
-        os.replace(tmp, manifest_path)
-    except Exception:
-        pass
+    with _MANIFEST_LOCK:
+        try:
+            data = {}
+            if manifest_path.exists():
+                with open(manifest_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+            data[thumb_filename] = {"src": src_path, "seen": int(time.time())}
+            tmp = manifest_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f)
+            os.replace(tmp, manifest_path)
+        except Exception:
+            pass
 
 
 def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cache: bool = True) -> str:
@@ -95,65 +126,81 @@ def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cach
         if not save_to_cache and ext == ".svg":
             return str(p)
 
-        mtime = p.stat().st_mtime
-        key = f"{file_path}_{mtime}_v3_alpha".encode("utf-8")
+        # Match cached thumbnails strictly by filename so --mh reuses them across restarts/moves
+        key = f"{p.name}_v4_fname".encode("utf-8")
         hash_base = hashlib.md5(key).hexdigest()
+        target_dir = cache_dir
 
-        target_dir = cache_dir if save_to_cache else EPHEMERAL_DIR
+        # Fast-path cache check before acquiring lock
         for cand_ext in (".png", ".jpg"):
             cand = target_dir / f"{hash_base}{cand_ext}"
-            if cand.exists() and cand.stat().st_size > 0:
+            if cand.exists() and cand.stat().st_size > 200:
                 try:
-                    os.utime(cand, None)
+                    if (time.time() - cand.stat().st_mtime) > 3600:
+                        os.utime(cand, None)
                 except OSError:
                     pass
                 return str(cand)
 
-        thumb_path = target_dir / f"{hash_base}.png"
-
         if ext == ".svg":
             return str(p)
 
-        if ext in IMAGE_EXTS:
-            with Image.open(p) as img:
-                img.thumbnail((420, 420))
-                img.convert("RGBA").save(str(thumb_path), "PNG", optimize=True)
-            _apply_rounded_corners_to_file(thumb_path)
-            if save_to_cache:
+        # Strict guard: skip incomplete/downloading video files
+        if ext in VIDEO_EXTS and _is_file_incomplete(str(p)):
+            return ""
+
+        # Per-file lock prevents duplicate ffmpeg runs for the same episode
+        with _get_key_lock(hash_base):
+            for cand_ext in (".png", ".jpg"):
+                cand = target_dir / f"{hash_base}{cand_ext}"
+                if cand.exists() and cand.stat().st_size > 200:
+                    return str(cand)
+
+            thumb_path = target_dir / f"{hash_base}.png"
+            tmp_thumb = target_dir / f"{hash_base}.tmp.{os.getpid()}.{threading.get_ident()}.png"
+
+            if ext in IMAGE_EXTS:
+                with Image.open(p) as img:
+                    img.thumbnail((420, 420))
+                    img.convert("RGBA").save(str(tmp_thumb), "PNG", optimize=True)
+                _apply_rounded_corners_to_file(tmp_thumb)
+                os.replace(tmp_thumb, thumb_path)
                 _record_manifest_entry(cache_dir, thumb_path.name, file_path)
-            return str(thumb_path)
-
-        if ext in VIDEO_EXTS and shutil.which("ffmpeg"):
-            seek_sec = 5.0
-            if shutil.which("ffprobe"):
-                try:
-                    probe_cmd = [
-                        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                        "-of", "default=noprint_wrappers=1:nokey=1", str(p)
-                    ]
-                    pr = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=1.5)
-                    if pr.returncode == 0 and pr.stdout.strip():
-                        duration = float(pr.stdout.strip())
-                        if duration > 4.0:
-                            # Random timestamp strictly within the first quarter (5% to 25% of duration)
-                            low_bound = max(1.0, duration * 0.05)
-                            high_bound = max(low_bound + 0.5, duration * 0.25)
-                            seek_sec = round(random.uniform(low_bound, high_bound), 2)
-                        elif duration > 1.0:
-                            seek_sec = round(duration * 0.15, 2)
-                except Exception:
-                    pass
-
-            cmd_random_first_quarter = [
-                "ffmpeg", "-v", "quiet", "-y", "-ss", str(seek_sec), "-i", str(p),
-                "-vframes", "1", "-vf", "scale='min(480,iw)':-1", str(thumb_path)
-            ]
-            res2 = subprocess.run(cmd_random_first_quarter, timeout=2.5)
-            if res2.returncode == 0 and thumb_path.exists() and thumb_path.stat().st_size > 0:
-                _apply_rounded_corners_to_file(thumb_path)
-                if save_to_cache:
-                    _record_manifest_entry(cache_dir, thumb_path.name, file_path)
                 return str(thumb_path)
+
+            if ext in VIDEO_EXTS and shutil.which("ffmpeg"):
+                seek_sec = 12.0
+                if shutil.which("ffprobe"):
+                    try:
+                        probe_cmd = [
+                            "ffprobe", "-v", "error", "-show_entries", "format=duration",
+                            "-of", "default=noprint_wrappers=1:nokey=1", str(p)
+                        ]
+                        pr = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=1.5)
+                        if pr.returncode == 0 and pr.stdout.strip():
+                            duration = float(pr.stdout.strip())
+                            if duration > 10.0:
+                                seek_sec = round(min(180.0, max(5.0, duration * 0.12)), 2)
+                            elif duration > 1.0:
+                                seek_sec = round(duration * 0.2, 2)
+                    except Exception:
+                        pass
+
+                cmd_smart = [
+                    "ffmpeg", "-v", "quiet", "-y", "-ss", str(seek_sec), "-i", str(p),
+                    "-vframes", "1", "-vf", "scale='min(480,iw)':-1", str(tmp_thumb)
+                ]
+                res2 = subprocess.run(cmd_smart, timeout=3.0)
+                if res2.returncode == 0 and tmp_thumb.exists() and tmp_thumb.stat().st_size > 200:
+                    _apply_rounded_corners_to_file(tmp_thumb)
+                    os.replace(tmp_thumb, thumb_path)
+                    _record_manifest_entry(cache_dir, thumb_path.name, file_path)
+                    return str(thumb_path)
+                if tmp_thumb.exists():
+                    try:
+                        tmp_thumb.unlink()
+                    except OSError:
+                        pass
 
             cmd_cover = [
                 "ffmpeg", "-v", "quiet", "-y", "-i", str(p),
@@ -369,12 +416,17 @@ class ThumbnailManager(QObject):
         if ext_low not in IMAGE_EXTS and ext_low not in VIDEO_EXTS:
             return ""
         try:
-            st = os.stat(file_path)
-            key = f"{file_path}_{st.st_mtime}_v3_alpha".encode("utf-8")
+            fname = os.path.basename(file_path)
+            key = f"{fname}_v4_fname".encode("utf-8")
             hash_base = hashlib.md5(key).hexdigest()
             for ext in (".png", ".jpg"):
                 thumb_path = self.cache_dir / f"{hash_base}{ext}"
                 if thumb_path.exists() and thumb_path.stat().st_size > 0:
+                    try:
+                        if (time.time() - thumb_path.stat().st_mtime) > 3600:
+                            os.utime(thumb_path, None)
+                    except OSError:
+                        pass
                     return str(thumb_path)
         except Exception:
             pass

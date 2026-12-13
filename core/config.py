@@ -518,12 +518,23 @@ class ConfigManager:
             except Exception:
                 manifest = {}
 
-        # Step 1: Immediately purge thumbnails whose original source file was deleted
+        # Step 1: Purge thumbnails not seen for > 14 days OR whose original source file was deleted
         dirty_manifest = False
+        now_ts = time.time()
+        max_unseen_sec = 14 * 86400
         if thumbs_dir.exists():
             for thumb_file in list(thumbs_dir.iterdir()):
                 if not thumb_file.is_file():
                     continue
+                try:
+                    last_seen = thumb_file.stat().st_mtime
+                    if (now_ts - last_seen) > max_unseen_sec:
+                        thumb_file.unlink()
+                        manifest.pop(thumb_file.name, None)
+                        dirty_manifest = True
+                        continue
+                except OSError:
+                    pass
                 meta = manifest.get(thumb_file.name)
                 if meta:
                     src_path = meta.get("src", "")
@@ -535,19 +546,22 @@ class ConfigManager:
                         manifest.pop(thumb_file.name, None)
                         dirty_manifest = True
 
-        # Step 2: Smart LFU + Recency Cache Eviction — Retain thumbnails belonging to frequently visited folders
-        # and evict thumbnails from the least-visited folders first when cache exceeds max_cache_mb
+        # Step 2: Smart Cache Eviction strictly scoped to thumbs_dir (never triggered by mpv_shaders/posters)
+        # Never evict any thumbnail seen within the last 24 hours.
         max_bytes = int(self.get("max_cache_mb", 500) * 1024 * 1024)
-        current_size = self.get_cache_size_bytes()
+        thumbs_size = 0
+        files = []
         visit_counts = dict(self.get("folder_visit_counts", {}) or {})
 
-        if current_size > max_bytes and thumbs_dir.exists():
-            files = []
+        if thumbs_dir.exists():
             for p in thumbs_dir.rglob("*"):
                 if p.is_file():
                     try:
                         st = p.stat()
-                        last_used = max(st.st_atime, st.st_mtime)
+                        thumbs_size += st.st_size
+                        last_used = st.st_mtime
+                        if (now_ts - last_used) < 86400:
+                            continue
                         meta = manifest.get(p.name, {})
                         src_path = str(meta.get("src") or "")
                         parent_dir = os.path.dirname(src_path) if src_path else ""
@@ -555,17 +569,17 @@ class ConfigManager:
                         files.append((p, folder_visits, last_used, st.st_size))
                     except OSError:
                         pass
-            # Sort ascending by (folder_visits, last_used) so least-visited folders are evicted first!
-            files.sort(key=lambda x: (x[1], x[2]))
 
-            target_bytes = int(max_bytes * 0.98)
+        if thumbs_size > max_bytes and files:
+            files.sort(key=lambda x: (x[1], x[2]))
+            target_bytes = int(max_bytes * 0.90)
             for p, _, _, sz in files:
                 try:
                     p.unlink()
                     manifest.pop(p.name, None)
                     dirty_manifest = True
-                    current_size -= sz
-                    if current_size <= target_bytes:
+                    thumbs_size -= sz
+                    if thumbs_size <= target_bytes:
                         break
                 except Exception:
                     pass

@@ -1732,6 +1732,19 @@ ApplicationWindow {
                                     font.pixelSize: mhWindow.fontSmall
                                     font.bold: true
                                 }
+                                Text {
+                                    visible: Boolean(mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_airing)
+                                    text: "•"
+                                    color: Theme.textTertiary
+                                    font.bold: true
+                                }
+                                Text {
+                                    visible: Boolean(mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_airing)
+                                    text: "Total: " + ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.total_airing_eps) ? mhWindow.currentShowSummary.total_airing_eps : "Unknown")
+                                    color: "#fbbf24"
+                                    font.pixelSize: mhWindow.fontSmall
+                                    font.bold: true
+                                }
                                 Text { text: "•"; color: Theme.textTertiary; font.bold: true }
                                 Text {
                                     text: "Time: " + ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.total_duration) ? mhWindow.currentShowSummary.total_duration : "-")

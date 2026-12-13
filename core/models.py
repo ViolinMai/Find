@@ -778,7 +778,7 @@ class MediaHubCardModel(QAbstractListModel):
 
     def update_jellyfin_in_place(self, file_path: str, meta: dict):
         for idx, c in enumerate(self._cards):
-            if c.get("path") == file_path:
+            if c.get("path") == file_path or c.get("show_path") == file_path:
                 changed_roles = []
                 poster = meta.get("poster", "")
                 if poster and c.get("poster") != poster:
@@ -788,6 +788,15 @@ class MediaHubCardModel(QAbstractListModel):
                     if c.get("_art_source") != new_art:
                         c["_art_source"] = new_art
                         changed_roles.append(self.ArtSourceRole)
+                if c.get("path") == file_path and not c.get("is_airing_card"):
+                    title = str(meta.get("title") or "").strip()
+                    if title:
+                        if c.get("episode_title") != title:
+                            c["episode_title"] = title
+                            changed_roles.append(self.EpisodeTitleRole)
+                        if not c.get("is_recently_added_card") and c.get("display_title") != title:
+                            c["display_title"] = title
+                            changed_roles.append(self.DisplayTitleRole)
                 if meta.get("overview") and c.get("overview") != meta["overview"]:
                     c["overview"] = meta["overview"]
                     changed_roles.append(self.OverviewRole)

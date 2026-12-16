@@ -655,7 +655,7 @@ RowLayout {
                     iconGlyph: "📁"
                     text: "Folder"
                     font.bold: true
-                    onTriggered: backend.createItem("folder", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("folder")
                 }
                 MenuSeparator {
                     contentItem: Rectangle { implicitHeight: 1; color: Theme.borderDim }
@@ -663,27 +663,27 @@ RowLayout {
                 StyledMenuItem {
                     iconGlyph: "📄"
                     text: "Text Document (.txt)"
-                    onTriggered: backend.createItem("txt", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("txt")
                 }
                 StyledMenuItem {
                     iconGlyph: "🐍"
                     text: "Python Script (.py)"
-                    onTriggered: backend.createItem("py", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("py")
                 }
                 StyledMenuItem {
                     iconGlyph: "🦀"
                     text: "Rust Source (.rs)"
-                    onTriggered: backend.createItem("rs", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("rs")
                 }
                 StyledMenuItem {
                     iconGlyph: "📋"
                     text: "JSON File (.json)"
-                    onTriggered: backend.createItem("json", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("json")
                 }
                 StyledMenuItem {
                     iconGlyph: "🔗"
                     text: "Symbolic Link"
-                    onTriggered: backend.createItem("link", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("link")
                 }
                 MenuSeparator {
                     contentItem: Rectangle { implicitHeight: 1; color: Theme.borderDim }
@@ -691,7 +691,7 @@ RowLayout {
                 StyledMenuItem {
                     iconGlyph: "◻️"
                     text: "Empty File"
-                    onTriggered: backend.createItem("empty", "")
+                    onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("empty")
                 }
             }
         }

@@ -13,6 +13,20 @@ Dialog {
 
     property var propsData: ({})
     property string targetPath: ""
+    property string md5Hash: ""
+    property string sha256Hash: ""
+    property bool isCalculatingHash: false
+
+    Connections {
+        target: backend
+        function onFileHashesReady(filePath, hashes) {
+            if (filePath === root.targetPath) {
+                root.md5Hash = hashes.md5 || ""
+                root.sha256Hash = hashes.sha256 || ""
+                root.isCalculatingHash = false
+            }
+        }
+    }
 
     property bool uR: true
     property bool uW: true
@@ -46,6 +60,9 @@ Dialog {
         if (!info || !info.path) return
         targetPath = info.path
         propsData = info
+        md5Hash = ""
+        sha256Hash = ""
+        isCalculatingHash = false
         uR = Boolean(info.u_r)
         uW = Boolean(info.u_w)
         uX = Boolean(info.u_x)
@@ -236,6 +253,77 @@ Dialog {
                     PermPill { label: "Read (r)"; activeBit: root.oR; onToggledBit: root.oR = !root.oR }
                     PermPill { label: "Write (w)"; activeBit: root.oW; onToggledBit: root.oW = !root.oW }
                     PermPill { label: "Exec (x)"; activeBit: root.oX; onToggledBit: root.oX = !root.oX }
+                }
+            }
+        }
+
+        // File Checksums Card (MD5 & SHA-256)
+        Rectangle {
+            visible: !Boolean(root.propsData.is_dir)
+            Layout.fillWidth: true
+            implicitHeight: hashCol.implicitHeight + 18
+            color: Theme.bgCard
+            radius: Theme.radiusMedium
+            border.color: Theme.borderDim
+
+            ColumnLayout {
+                id: hashCol
+                anchors.fill: parent
+                anchors.margins: 10
+                spacing: 6
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    Text {
+                        text: "🔐 Checksums (MD5 / SHA-256)"
+                        color: Theme.textPrimary
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.bold: true
+                        Layout.fillWidth: true
+                    }
+                    Button {
+                        text: root.isCalculatingHash ? "⏳ Calculating..." : (root.md5Hash !== "" ? "↻ Recalculate" : "⚡ Calculate Hashes")
+                        enabled: !root.isCalculatingHash
+                        onClicked: {
+                            if (backend && root.targetPath !== "") {
+                                root.isCalculatingHash = true
+                                backend.calculateFileHashes(root.targetPath)
+                            }
+                        }
+                        contentItem: Text { text: parent.text; color: "#ffffff"; font.bold: true; font.pixelSize: Math.round(9 * Theme.scaleFactor); horizontalAlignment: Text.AlignHCenter }
+                        background: Rectangle {
+                            implicitWidth: Math.round(125 * Theme.scaleFactor)
+                            implicitHeight: Math.round(24 * Theme.scaleFactor)
+                            color: parent.hovered ? Theme.accentHover : Theme.accent
+                            radius: Theme.radiusSmall
+                        }
+                    }
+                }
+
+                RowLayout {
+                    visible: root.md5Hash !== ""
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text { text: "MD5:"; color: Theme.textTertiary; font.pixelSize: Math.round(9 * Theme.scaleFactor); font.bold: true; Layout.preferredWidth: 52 }
+                    Text { text: root.md5Hash; color: Theme.textPrimary; font.family: "monospace"; font.pixelSize: Math.round(8.8 * Theme.scaleFactor); Layout.fillWidth: true; elide: Text.ElideMiddle }
+                    Button {
+                        text: "📋"
+                        onClicked: if (backend) backend.copyToClipboard(root.md5Hash)
+                        background: Rectangle { implicitWidth: 26; implicitHeight: 22; color: parent.hovered ? Theme.bgHover : Theme.bgSurface; radius: 4; border.color: Theme.borderDim }
+                    }
+                }
+
+                RowLayout {
+                    visible: root.sha256Hash !== ""
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text { text: "SHA256:"; color: Theme.textTertiary; font.pixelSize: Math.round(9 * Theme.scaleFactor); font.bold: true; Layout.preferredWidth: 52 }
+                    Text { text: root.sha256Hash; color: Theme.textPrimary; font.family: "monospace"; font.pixelSize: Math.round(8.8 * Theme.scaleFactor); Layout.fillWidth: true; elide: Text.ElideMiddle }
+                    Button {
+                        text: "📋"
+                        onClicked: if (backend) backend.copyToClipboard(root.sha256Hash)
+                        background: Rectangle { implicitWidth: 26; implicitHeight: 22; color: parent.hovered ? Theme.bgHover : Theme.bgSurface; radius: 4; border.color: Theme.borderDim }
+                    }
                 }
             }
         }

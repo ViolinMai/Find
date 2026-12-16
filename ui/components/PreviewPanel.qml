@@ -253,6 +253,12 @@ Rectangle {
                 DetailRow { label: "Modified"; val: root.hasSelection ? root.safeVal(root.item.modified) : "" }
 
                 readonly property bool isVideoItem: root.hasSelection && root.item.is_video === true
+                readonly property bool isImageItem: root.hasSelection && root.item.is_image === true
+
+                DetailRow { visible: detailsCol.isImageItem; label: "Resolution"; val: root.hasSelection ? (root.safeVal(root.item.resolution) || "…") : "" }
+                DetailRow { visible: detailsCol.isImageItem; label: "Format / Codec"; val: root.hasSelection ? (root.safeVal(root.item.codec) || "…") : "" }
+                DetailRow { visible: detailsCol.isImageItem; label: "Color Mode"; val: root.hasSelection ? (root.safeVal(root.item.color_profile) || "…") : "" }
+                DetailRow { visible: detailsCol.isImageItem; label: "Compression"; val: root.hasSelection ? (root.safeVal(root.item.compression) || "…") : "" }
 
                 DetailRow { visible: detailsCol.isVideoItem; label: "Resolution"; val: root.hasSelection ? (root.safeVal(root.item.resolution) || "…") : "" }
                 DetailRow { visible: detailsCol.isVideoItem; label: "Video Codec"; val: root.hasSelection ? (root.safeVal(root.item.codec) || "…") : "" }

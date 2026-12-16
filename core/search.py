@@ -7,7 +7,7 @@ from PySide6.QtCore import QObject, Signal, Slot, QRunnable, QThreadPool, QTimer
 
 
 SKIP_INDEX_DIRS = {
-    ".cache", ".local", ".config", ".git", "node_modules", "__pycache__",
+    ".cache", ".local", ".git", "node_modules", "__pycache__",
     "target", "build", "dist", "venv", ".venv", ".cargo", ".rustup",
     ".mozilla", ".thunderbird", ".steam", "Steam", "steamapps", ".wine",
     "proc", "sys", "dev", "run", "tmp", "var", "usr", "lib", "lib64",
@@ -38,14 +38,12 @@ class IndexTask(QRunnable):
             if not base_dir.exists():
                 continue
             for root, dirs, files in os.walk(str(base_dir)):
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_INDEX_DIRS and not d.startswith(".Trash")]
+                dirs[:] = [d for d in dirs if d not in SKIP_INDEX_DIRS and not d.startswith(".Trash")]
                 try:
                     r_stat = os.stat(root)
                     cached_time = existing_index.get(root, {}).get("mtime", 0)
                     if r_stat.st_mtime != cached_time:
-                        f_items = [f for f in files if not f.startswith(".")]
-                        d_items = [d for d in dirs if not d.startswith(".")]
-                        updated[root] = {"mtime": r_stat.st_mtime, "files": f_items, "dirs": d_items}
+                        updated[root] = {"mtime": r_stat.st_mtime, "files": list(files), "dirs": list(dirs)}
                 except (PermissionError, OSError):
                     pass
 
@@ -202,8 +200,6 @@ class SearchQueryTask(QRunnable):
                     for entry in it:
                         if self._is_cancelled():
                             return
-                        if entry.name.startswith("."):
-                            continue
                         is_d = entry.is_dir(follow_symlinks=False)
                         if _matches_item(entry.name, is_d):
                             seen_paths.add(entry.path)
@@ -220,7 +216,7 @@ class SearchQueryTask(QRunnable):
             for root, dirs, files in os.walk(clean_curr):
                 if self._is_cancelled():
                     return
-                dirs[:] = [d for d in dirs if not d.startswith(".") and d not in SKIP_INDEX_DIRS]
+                dirs[:] = [d for d in dirs if d not in SKIP_INDEX_DIRS and not d.startswith(".Trash")]
                 for d in dirs:
                     if _matches_item(d, True):
                         fp = os.path.join(root, d)
@@ -232,8 +228,6 @@ class SearchQueryTask(QRunnable):
                                     self.ready_signal.emit(results)
                                 return
                 for f in files:
-                    if f.startswith("."):
-                        continue
                     if _matches_item(f, False):
                         fp = os.path.join(root, f)
                         if fp not in seen_paths:

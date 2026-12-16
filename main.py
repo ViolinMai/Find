@@ -14,6 +14,7 @@ from PySide6.QtQuick import QQuickWindow
 from PySide6.QtQuickControls2 import QQuickStyle
 from PySide6.QtNetwork import QLocalSocket, QLocalServer
 from core.backend import FileManagerBackend
+from core.debug_profiler import PERF
 
 
 def _setup_logging():
@@ -100,6 +101,7 @@ def main():
 
     parser = argparse.ArgumentParser(description="Find - Modern Linux Wayland File Manager & Picker")
     parser.add_argument("--daemon", action="store_true", help="Run background media daemon loop")
+    parser.add_argument("--debug", action="store_true", help="Enable detailed CPU/RAM/VRAM & call performance profiler")
     parser.add_argument("--new-window", action="store_true", help="Force open in a new standalone Find window")
     parser.add_argument("--mh", action="store_true", help="Launch directly in standalone MediaHub Window")
     parser.add_argument("--picker", action="store_true", help="Launch in File/Folder Picker mode")
@@ -121,6 +123,8 @@ def main():
 
     is_mediahub_launch = bool(args.mh)
     is_picker_launch = bool(args.picker or args.folder or args.save)
+    if getattr(args, "debug", False):
+        PERF.enable(mode="mediahub" if is_mediahub_launch else ("picker" if is_picker_launch else "find"))
     cleaned_paths = [_normalize_cli_target(p) for p in (args.paths or []) if p]
 
     app = QGuiApplication(sys.argv)
@@ -135,6 +139,8 @@ def main():
 
     engine = QQmlApplicationEngine()
     backend = FileManagerBackend(app, is_picker_mode=is_picker_launch, is_mediahub_mode=is_mediahub_launch)
+    if getattr(args, "debug", False):
+        PERF.attach_backend(backend)
 
     ipc_server = None
     if not is_picker_launch and not is_mediahub_launch:

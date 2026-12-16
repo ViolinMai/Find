@@ -15,7 +15,7 @@ Rectangle {
     property var scrollMemoryMap: ({})
     property string activeTrackedDir: ""
     property bool isRestoringScroll: false
-    readonly property bool hasOpenModal: permDeleteDialog.visible || airingLinkDialog.visible || desktopMakerModal.visible || propertiesModal.visible || dolphinMenu.visible || dolphinMenu.hasDialogOpen || backgroundMenu.visible
+    readonly property bool hasOpenModal: permDeleteDialog.visible || airingLinkDialog.visible || desktopMakerModal.visible || propertiesModal.visible || batchRenameModal.visible || dolphinMenu.visible || dolphinMenu.hasDialogOpen || backgroundMenu.visible
 
     function saveScrollForCurrentDir() {
         if (!backend || isRestoringScroll || !activeTrackedDir || activeTrackedDir === "mediahub://") return
@@ -123,12 +123,21 @@ Rectangle {
     }
 
     function openRenameForSelected() {
-        if (backend && backend.selectedItem && backend.selectedItem.path) {
+        if (!backend) return
+        if (backend.selectedPaths && backend.selectedPaths.length > 1) {
+            batchRenameModal.openForPaths(backend.selectedPaths)
+            return
+        }
+        if (backend.selectedItem && backend.selectedItem.path) {
             dolphinMenu.targetPath = backend.selectedItem.path
             dolphinMenu.targetName = backend.selectedItem.name
             dolphinMenu.isDir = backend.selectedItem.is_dir
             dolphinMenu.openRenameModal()
         }
+    }
+
+    BatchRenameDialog {
+        id: batchRenameModal
     }
 
     DesktopMakerDialog {
@@ -471,6 +480,11 @@ Rectangle {
         onRequestAiringLinkModal: function(aid, aTitle) {
             airingLinkDialog.openForAiring(aid, aTitle)
         }
+        onRequestBatchRename: function() {
+            if (backend && backend.selectedPaths && backend.selectedPaths.length > 1) {
+                batchRenameModal.openForPaths(backend.selectedPaths)
+            }
+        }
     }
 
     StyledMenu {
@@ -480,12 +494,12 @@ Rectangle {
             iconGlyph: "📁"
             text: "New Folder"
             font.bold: true
-            onTriggered: backend.createItem("folder", "")
+            onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("folder")
         }
         StyledMenuItem {
             iconGlyph: "📄"
             text: "New Text File"
-            onTriggered: backend.createItem("txt", "")
+            onTriggered: if (root.appWindow) root.appWindow.openNewItemDialog("txt")
         }
         MenuSeparator {
             contentItem: Rectangle { implicitHeight: 1; color: Theme.borderDim }

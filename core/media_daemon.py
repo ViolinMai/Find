@@ -286,6 +286,15 @@ def send_ipc_cmd(sock: socket.socket, cmd_list: list, req_id: int = 99):
         pass
 
 
+def remove_all_external_subs(sock: socket.socket):
+    tracks = query_ipc(sock, "track-list", 7)
+    if not isinstance(tracks, list):
+        return
+    for tr in tracks:
+        if isinstance(tr, dict) and tr.get("type") == "sub" and tr.get("external") is True and tr.get("id") is not None:
+            send_ipc_cmd(sock, ["sub-remove", int(tr["id"])], 8)
+
+
 def get_loaded_external_subs(sock: socket.socket, fallback_dir: str) -> set:
     loaded = set()
     tracks = query_ipc(sock, "track-list", 6)
@@ -494,6 +503,8 @@ def run_daemon_loop():
                             else:
                                 st["jellyfin"] = {}
 
+                            # Clear external subtitles from the previous episode so they never bleed into the next episode
+                            remove_all_external_subs(s)
                             all_prog = load_json_safe(progress_file)
                             saved_next = all_prog.get(resolved, {})
                             loaded_subs = get_loaded_external_subs(s, st["base_dir"])
@@ -535,8 +546,16 @@ def run_daemon_loop():
                                     existing_ch = query_ipc(s, "chapter-list", 14)
                                     if not existing_ch:
                                         send_ipc_cmd(s, ["set_property", "chapter-list", jf_chapters], 15)
-                                # Attach only external subtitles not already loaded via CLI --sub-file (prevents duplicates in iOSD)
+                                # Attach saved ext_sub and matching local external subtitles for the initial episode via IPC
                                 already_subs = get_loaded_external_subs(s, st["base_dir"])
+                                init_prog = load_json_safe(progress_file).get(st["active_file"], {})
+                                init_saved_sub = init_prog.get("ext_sub", "") if isinstance(init_prog, dict) else ""
+                                if init_saved_sub and os.path.exists(init_saved_sub):
+                                    abs_init_sub = os.path.abspath(init_saved_sub)
+                                    if abs_init_sub not in already_subs:
+                                        send_ipc_cmd(s, ["sub-add", abs_init_sub, "select"], 18)
+                                        already_subs.add(abs_init_sub)
+                                    st["last_sub"] = abs_init_sub
                                 for auto_sub in find_matching_external_subs(st["active_file"]):
                                     if auto_sub not in already_subs:
                                         send_ipc_cmd(s, ["sub-add", auto_sub, "select" if not already_subs else "auto"], 18)
@@ -571,7 +590,8 @@ def run_daemon_loop():
                             st["eof_reached"] = True
 
                         ext_sub = detect_external_sub(s, st["base_dir"])
-                        if not st.get("anonymous_mode") and ext_sub and ext_sub != st["last_sub"]:
+                        can_record_sub = (st["switch_ts"] == 0.0) or ((time.time() - st["switch_ts"]) >= 2.0)
+                        if can_record_sub and not st.get("anonymous_mode") and ext_sub and ext_sub != st["last_sub"]:
                             st["last_sub"] = ext_sub
                             update_progress_entry(
                                 progress_file,

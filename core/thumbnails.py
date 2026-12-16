@@ -7,7 +7,7 @@ import tempfile
 import subprocess
 import shutil
 from pathlib import Path
-from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool
+from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QTimer
 from PIL import Image, ImageDraw, ImageChops
 
 _MANIFEST_LOCK = threading.Lock()
@@ -37,6 +37,7 @@ def _is_file_incomplete(file_path: str) -> bool:
         return True
     return False
 
+
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".m4v"}
 TEXT_EXTS = {
@@ -45,6 +46,7 @@ TEXT_EXTS = {
     ".js", ".ts", ".qml", ".html", ".css", ".xml", ".csv", ".log",
     ".srt", ".ass", ".sub"
 }
+
 
 def _get_ephemeral_preview_dir() -> Path:
     xdg_run = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -72,7 +74,6 @@ def _apply_rounded_corners_to_file(img_path: Path, radius: int = 18):
             im_rgba = im.convert("RGBA")
             w, h = im_rgba.size
             orig_alpha = im_rgba.getchannel("A")
-            # If the image already has transparency (e.g. transparent PNG icon/sprite), preserve its alpha!
             extrema = orig_alpha.getextrema()
             has_transparency = extrema is not None and extrema[0] < 250
 
@@ -121,13 +122,16 @@ def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cach
         if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
             return ""
 
-        # For Folder Previews (save_to_cache=False), still generate a lightweight 420px thumbnail in EPHEMERAL_DIR
-        # so QML never decodes 48MP raw images into RAM!
         if not save_to_cache and ext == ".svg":
             return str(p)
 
-        # Match cached thumbnails strictly by filename so --mh reuses them across restarts/moves
-        key = f"{p.name}_v4_fname".encode("utf-8")
+        st = p.stat()
+        if ext in VIDEO_EXTS:
+            # Videos: filename + size so moving between folders keeps cache shared between Find & --mh without collisions
+            key = f"{p.name}_{st.st_size}_v5_vid".encode("utf-8")
+        else:
+            # Images: full path + size + mtime so identical names like icon.ico in different folders NEVER collide
+            key = f"{os.path.abspath(str(p))}_{st.st_size}_{int(st.st_mtime)}_v5_img".encode("utf-8")
         hash_base = hashlib.md5(key).hexdigest()
         target_dir = cache_dir
 
@@ -238,7 +242,6 @@ class ThumbnailTask(QRunnable):
         self.is_valid_fn = is_valid_fn
 
     def run(self):
-        # Drop the task if the user scrolled past this window and invalidated it
         if callable(self.is_valid_fn) and not self.is_valid_fn(self.file_path):
             return
         res = generate_single_thumbnail_sync(self.file_path, self.cache_dir, save_to_cache=True)
@@ -254,8 +257,7 @@ class ThumbnailTask(QRunnable):
 class FolderPreviewTask(QRunnable):
     """
     Fast Breadth-First search across the folder and its subfolders.
-    Immediately stops scanning as soon as up to 4 media (video/image) files are found
-    so CPU is never stressed, and does NOT write anything to the persistent disk cache.
+    Immediately stops scanning as soon as up to 4 media (video/image) files are found.
     """
     def __init__(self, folder_path: str, cache_dir: Path, show_hidden: bool, callback_signal):
         super().__init__()
@@ -379,9 +381,40 @@ class ThumbnailManager(QObject):
         self.in_flight = set()
         self.requested_folders = set()
         self.in_flight_folders = set()
-        self.folder_cache = {}
+        self._folder_cache_file = cache_dir / "folder_previews_cache.json"
+        self.folder_cache = self._load_folder_cache_from_disk()
+        self._folder_cache_save_timer = QTimer(self)
+        self._folder_cache_save_timer.setSingleShot(True)
+        self._folder_cache_save_timer.setInterval(1200)
+        self._folder_cache_save_timer.timeout.connect(self._flush_folder_cache_to_disk)
         self._internalThumbnailDone.connect(self._on_thumb_task_done)
         self._internalFolderPreviewDone.connect(self._on_folder_task_done)
+
+    def _load_folder_cache_from_disk(self) -> dict:
+        if self._folder_cache_file.exists():
+            try:
+                with open(self._folder_cache_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_folder_cache_to_disk(self):
+        self._folder_cache_save_timer.start()
+
+    def _flush_folder_cache_to_disk(self):
+        snapshot = dict(self.folder_cache)
+        def _write():
+            try:
+                tmp = self._folder_cache_file.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(snapshot, f)
+                os.replace(tmp, self._folder_cache_file)
+            except Exception:
+                pass
+        QThreadPool.globalInstance().start(_write)
 
     def remove_thumbnail_for_path(self, file_path: str):
         try:
@@ -407,6 +440,13 @@ class ThumbnailManager(QObject):
         except Exception:
             pass
 
+    @staticmethod
+    def is_supported_thumb_ext(file_path: str) -> bool:
+        if not file_path:
+            return False
+        ext_low = os.path.splitext(file_path)[1].lower()
+        return ext_low in IMAGE_EXTS or ext_low in VIDEO_EXTS
+
     def get_existing_thumbnail(self, file_path: str):
         if not file_path:
             return ""
@@ -416,8 +456,11 @@ class ThumbnailManager(QObject):
         if ext_low not in IMAGE_EXTS and ext_low not in VIDEO_EXTS:
             return ""
         try:
-            fname = os.path.basename(file_path)
-            key = f"{fname}_v4_fname".encode("utf-8")
+            st = os.stat(file_path)
+            if ext_low in VIDEO_EXTS:
+                key = f"{os.path.basename(file_path)}_{st.st_size}_v5_vid".encode("utf-8")
+            else:
+                key = f"{os.path.abspath(file_path)}_{st.st_size}_{int(st.st_mtime)}_v5_img".encode("utf-8")
             hash_base = hashlib.md5(key).hexdigest()
             for ext in (".png", ".jpg"):
                 thumb_path = self.cache_dir / f"{hash_base}{ext}"
@@ -504,4 +547,5 @@ class ThumbnailManager(QObject):
         self.in_flight_folders.discard(folder_path)
         self.folder_cache[folder_path] = previews if previews else []
         if previews:
+            self._save_folder_cache_to_disk()
             self.folderPreviewReady.emit(folder_path, previews)

@@ -518,13 +518,20 @@ class ConfigManager:
             except Exception:
                 manifest = {}
 
-        # Step 1: Purge thumbnails not seen for > 14 days OR whose original source file was deleted
+        # Step 1: Purge orphaned thumbnails (not in manifest / old hash keys) or deleted source files
         dirty_manifest = False
         now_ts = time.time()
         max_unseen_sec = 14 * 86400
         if thumbs_dir.exists():
             for thumb_file in list(thumbs_dir.iterdir()):
                 if not thumb_file.is_file():
+                    continue
+                meta = manifest.get(thumb_file.name)
+                if not meta:
+                    try:
+                        thumb_file.unlink()
+                    except OSError:
+                        pass
                     continue
                 try:
                     last_seen = thumb_file.stat().st_mtime
@@ -535,21 +542,18 @@ class ConfigManager:
                         continue
                 except OSError:
                     pass
-                meta = manifest.get(thumb_file.name)
-                if meta:
-                    src_path = meta.get("src", "")
-                    if not src_path or not os.path.exists(src_path):
-                        try:
-                            thumb_file.unlink()
-                        except OSError:
-                            pass
-                        manifest.pop(thumb_file.name, None)
-                        dirty_manifest = True
+                src_path = meta.get("src", "")
+                if not src_path or not os.path.exists(src_path):
+                    try:
+                        thumb_file.unlink()
+                    except OSError:
+                        pass
+                    manifest.pop(thumb_file.name, None)
+                    dirty_manifest = True
 
-        # Step 2: Smart Cache Eviction strictly scoped to thumbs_dir (never triggered by mpv_shaders/posters)
-        # Never evict any thumbnail seen within the last 24 hours.
+        # Step 2: Enforce Allocated Cache Limit across total cache size (excluding mpv_shaders & index_cache.json)
         max_bytes = int(self.get("max_cache_mb", 500) * 1024 * 1024)
-        thumbs_size = 0
+        total_cache_size = self.get_cache_size_bytes()
         files = []
         visit_counts = dict(self.get("folder_visit_counts", {}) or {})
 
@@ -558,28 +562,42 @@ class ConfigManager:
                 if p.is_file():
                     try:
                         st = p.stat()
-                        thumbs_size += st.st_size
                         last_used = st.st_mtime
-                        if (now_ts - last_used) < 86400:
+                        if (now_ts - last_used) < 600:
                             continue
                         meta = manifest.get(p.name, {})
                         src_path = str(meta.get("src") or "")
                         parent_dir = os.path.dirname(src_path) if src_path else ""
                         folder_visits = int(visit_counts.get(parent_dir, 0) or 0)
-                        files.append((p, folder_visits, last_used, st.st_size))
+                        files.append((p, folder_visits, last_used, st.st_size, True))
                     except OSError:
                         pass
 
-        if thumbs_size > max_bytes and files:
+        for extra_dir_name in ("jf_posters_v2", "jf_backdrops", "airing_posters"):
+            extra_dir = self.cache_dir / extra_dir_name
+            if extra_dir.exists():
+                for p in extra_dir.rglob("*"):
+                    if p.is_file():
+                        try:
+                            st = p.stat()
+                            last_used = st.st_mtime
+                            if (now_ts - last_used) < 3600:
+                                continue
+                            files.append((p, 0, last_used, st.st_size, False))
+                        except OSError:
+                            pass
+
+        if total_cache_size > max_bytes and files:
             files.sort(key=lambda x: (x[1], x[2]))
-            target_bytes = int(max_bytes * 0.90)
-            for p, _, _, sz in files:
+            target_bytes = int(max_bytes * 0.88)
+            for p, _, _, sz, is_thumb in files:
                 try:
                     p.unlink()
-                    manifest.pop(p.name, None)
-                    dirty_manifest = True
-                    thumbs_size -= sz
-                    if thumbs_size <= target_bytes:
+                    if is_thumb:
+                        manifest.pop(p.name, None)
+                        dirty_manifest = True
+                    total_cache_size -= sz
+                    if total_cache_size <= target_bytes:
                         break
                 except Exception:
                     pass

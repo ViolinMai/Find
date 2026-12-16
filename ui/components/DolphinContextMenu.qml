@@ -50,6 +50,7 @@ StyledMenu {
     signal requestPermanentDelete(string targetPath)
     signal requestProperties(string targetPath)
     signal requestAiringLinkModal(string airingId, string airingTitle)
+    signal requestBatchRename()
 
     function popupSafe(anchorItem, mouseX, mouseY) {
         if (anchorItem && mouseX !== undefined && mouseY !== undefined) {
@@ -62,6 +63,13 @@ StyledMenu {
     function openRenameModal() {
         newNameField.text = root.targetName
         renameDialog.open()
+        newNameField.forceActiveFocus()
+        var dotIdx = root.targetName.lastIndexOf(".")
+        if (!root.isDir && dotIdx > 0) {
+            newNameField.select(0, dotIdx)
+        } else {
+            newNameField.selectAll()
+        }
     }
 
     // 1. Open / Open in New Tab / Open with Default
@@ -324,11 +332,16 @@ StyledMenu {
 
     StyledMenuItem {
         iconGlyph: "✏️"
-        text: "Rename..."
+        text: (backend && backend.selectedPaths && backend.selectedPaths.length > 1)
+              ? ("Batch Rename (" + backend.selectedPaths.length + " items)...")
+              : "Rename..."
         shortcutText: "F2"
         onTriggered: {
-            newNameField.text = root.targetName
-            renameDialog.open()
+            if (backend && backend.selectedPaths && backend.selectedPaths.length > 1) {
+                root.requestBatchRename()
+            } else {
+                root.openRenameModal()
+            }
         }
     }
 
@@ -337,6 +350,14 @@ StyledMenu {
     }
 
     // 4. WinRAR-Style Extract & Archive Options
+    StyledMenuItem {
+        visible: root.isArchiveTarget
+        iconGlyph: "👁️"
+        text: "Inspect Archive (Peek)..."
+        font.bold: true
+        onTriggered: if (backend) backend.inspectArchiveContents(root.targetPath, "")
+    }
+
     StyledMenuItem {
         visible: root.isArchiveTarget
         iconGlyph: "📂"
@@ -376,6 +397,11 @@ StyledMenu {
             onTriggered: {
                 customArchiveNameField.text = root.itemBaseName
                 customArchiveDialog.selectedFormat = "zip"
+                customArchiveDialog.selectedLevel = 5
+                customArchiveDialog.encryptEnabled = false
+                customArchiveDialog.encryptNames = false
+                customArchivePasswordField.text = ""
+                customArchiveDialog.archiveCaps = backend ? backend.getArchiveCapabilities() : ({ has_7z: false, has_zip: false, has_unrar: false })
                 customArchiveDialog.open()
                 customArchiveNameField.forceActiveFocus()
                 customArchiveNameField.selectAll()
@@ -605,16 +631,22 @@ StyledMenu {
         }
     }
 
-    // WinRAR-style "Add to archive..." Modal Dialog
+    // WinRAR-style "Add to archive..." Modal Dialog (Format, Compression Level & AES-256 Encryption)
     Dialog {
         id: customArchiveDialog
         title: "Add to Archive"
         anchors.centerIn: Overlay.overlay
-        width: Math.min(Math.round(410 * Theme.scaleFactor), Overlay.overlay ? Overlay.overlay.width - 32 : 440)
+        width: Math.min(Math.round(450 * Theme.scaleFactor), Overlay.overlay ? Overlay.overlay.width - 32 : 470)
         padding: 16
         modal: true
 
         property string selectedFormat: "zip"
+        property int selectedLevel: 5
+        property bool encryptEnabled: false
+        property bool encryptNames: false
+        property bool showPassword: false
+        property var archiveCaps: ({ has_7z: true, has_zip: true, has_unrar: true })
+        readonly property bool canEncryptFormat: selectedFormat === "zip" || selectedFormat === "7z"
 
         background: Rectangle {
             color: Theme.bgSurface
@@ -632,7 +664,7 @@ StyledMenu {
                 anchors.left: parent.left
                 anchors.leftMargin: 16
                 anchors.verticalCenter: parent.verticalCenter
-                text: "📦 Add to Archive"
+                text: "📦 Add to Archive (WinRAR Options)"
                 color: Theme.textPrimary
                 font.pixelSize: Theme.fontSizeMedium
                 font.bold: true
@@ -640,7 +672,7 @@ StyledMenu {
         }
 
         contentItem: ColumnLayout {
-            spacing: 12
+            spacing: 10
 
             Text {
                 text: "Archive Name:"
@@ -677,11 +709,11 @@ StyledMenu {
                 spacing: 6
 
                 Repeater {
-                    model: ["zip", "tar.gz", "tar.xz", "7z"]
+                    model: ["zip", "7z", "tar.gz", "tar.xz"]
                     delegate: Rectangle {
                         readonly property bool isChosen: customArchiveDialog.selectedFormat === modelData
                         Layout.fillWidth: true
-                        height: Math.round(30 * Theme.scaleFactor)
+                        height: Math.round(28 * Theme.scaleFactor)
                         radius: Theme.radiusSmall
                         color: isChosen ? Theme.accent : Theme.bgCard
                         border.color: isChosen ? Theme.accentHover : Theme.borderDim
@@ -702,6 +734,144 @@ StyledMenu {
                         }
                     }
                 }
+            }
+
+            Text {
+                text: "Compression Method:"
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSizeSmall
+                font.bold: true
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 5
+
+                Repeater {
+                    model: [
+                        { lvl: 0, lbl: "Store" },
+                        { lvl: 1, lbl: "Fast" },
+                        { lvl: 5, lbl: "Normal" },
+                        { lvl: 7, lbl: "Max" },
+                        { lvl: 9, lbl: "Ultra" }
+                    ]
+                    delegate: Rectangle {
+                        readonly property bool isChosen: customArchiveDialog.selectedLevel === modelData.lvl
+                        Layout.fillWidth: true
+                        height: Math.round(26 * Theme.scaleFactor)
+                        radius: Theme.radiusSmall
+                        color: isChosen ? "#350078d4" : Theme.bgCard
+                        border.color: isChosen ? Theme.accent : Theme.borderDim
+                        border.width: 1
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: modelData.lbl
+                            color: parent.isChosen ? Theme.textPrimary : Theme.textSecondary
+                            font.pixelSize: Math.round(9 * Theme.scaleFactor)
+                            font.bold: parent.isChosen
+                        }
+
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: customArchiveDialog.selectedLevel = modelData.lvl
+                        }
+                    }
+                }
+            }
+
+            // Encryption Section (ZIP & 7Z)
+            Rectangle {
+                visible: customArchiveDialog.canEncryptFormat
+                Layout.fillWidth: true
+                implicitHeight: encCol.implicitHeight + 16
+                radius: Theme.radiusMedium
+                color: Theme.bgCard
+                border.color: customArchiveDialog.encryptEnabled ? Theme.accent : Theme.borderDim
+                border.width: 1
+
+                ColumnLayout {
+                    id: encCol
+                    anchors.fill: parent
+                    anchors.margins: 8
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            text: "🔒 Encrypt Archive (AES-256 Password)"
+                            color: Theme.textPrimary
+                            font.pixelSize: Theme.fontSizeSmall
+                            font.bold: true
+                            Layout.fillWidth: true
+                        }
+                        Switch {
+                            checked: customArchiveDialog.encryptEnabled
+                            onToggled: customArchiveDialog.encryptEnabled = checked
+                        }
+                    }
+
+                    RowLayout {
+                        visible: customArchiveDialog.encryptEnabled
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        TextField {
+                            id: customArchivePasswordField
+                            Layout.fillWidth: true
+                            placeholderText: "Enter encryption password..."
+                            echoMode: customArchiveDialog.showPassword ? TextInput.Normal : TextInput.Password
+                            color: Theme.textPrimary
+                            font.pixelSize: Theme.fontSizeSmall
+                            selectByMouse: true
+                            onAccepted: customArchiveDialog.accept()
+                            background: Rectangle {
+                                implicitHeight: Math.round(30 * Theme.scaleFactor)
+                                color: Theme.bgSurface
+                                radius: Theme.radiusSmall
+                                border.color: customArchivePasswordField.activeFocus ? Theme.accent : Theme.borderDim
+                            }
+                        }
+
+                        Button {
+                            text: customArchiveDialog.showPassword ? "🙈" : "👁️"
+                            onClicked: customArchiveDialog.showPassword = !customArchiveDialog.showPassword
+                            background: Rectangle {
+                                implicitWidth: Math.round(32 * Theme.scaleFactor)
+                                implicitHeight: Math.round(30 * Theme.scaleFactor)
+                                color: parent.hovered ? Theme.bgHover : Theme.bgSurface
+                                border.color: Theme.borderDim
+                                radius: Theme.radiusSmall
+                            }
+                        }
+                    }
+
+                    RowLayout {
+                        visible: customArchiveDialog.encryptEnabled && customArchiveDialog.selectedFormat === "7z"
+                        Layout.fillWidth: true
+                        Text {
+                            text: "Encrypt file names (Hide file list inside .7z)"
+                            color: Theme.textSecondary
+                            font.pixelSize: Math.round(9 * Theme.scaleFactor)
+                            Layout.fillWidth: true
+                        }
+                        Switch {
+                            checked: customArchiveDialog.encryptNames
+                            onToggled: customArchiveDialog.encryptNames = checked
+                        }
+                    }
+                }
+            }
+
+            // Missing Dependency Hint (Small Text)
+            Text {
+                visible: (!customArchiveDialog.archiveCaps.has_7z && (customArchiveDialog.selectedFormat === "7z" || customArchiveDialog.encryptEnabled))
+                Layout.fillWidth: true
+                text: "Note: Requires system package '7zip' (7z) for .7z archives and AES-256 encryption."
+                color: "#fbbf24"
+                font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
+                wrapMode: Text.WordWrap
             }
 
             RowLayout {
@@ -728,19 +898,20 @@ StyledMenu {
                 }
 
                 Button {
-                    text: "🗜️ Create Archive"
+                    text: customArchiveDialog.encryptEnabled ? "🔒 Create Encrypted" : "🗜️ Create Archive"
+                    enabled: !customArchiveDialog.encryptEnabled || customArchivePasswordField.text.length > 0
                     onClicked: customArchiveDialog.accept()
                     contentItem: Text {
                         text: parent.text
-                        color: "#ffffff"
+                        color: parent.enabled ? "#ffffff" : Theme.textTertiary
                         font.bold: true
                         font.pixelSize: Theme.fontSizeNormal
                         horizontalAlignment: Text.AlignHCenter
                     }
                     background: Rectangle {
-                        implicitWidth: Math.round(135 * Theme.scaleFactor)
+                        implicitWidth: Math.round(148 * Theme.scaleFactor)
                         implicitHeight: Math.round(32 * Theme.scaleFactor)
-                        color: parent.hovered ? Theme.accentHover : Theme.accent
+                        color: parent.enabled ? (parent.hovered ? Theme.accentHover : Theme.accent) : Theme.bgCard
                         radius: Theme.radiusSmall
                     }
                 }
@@ -749,7 +920,14 @@ StyledMenu {
 
         onAccepted: {
             if (backend) {
-                backend.compressItem(root.targetPath, customArchiveDialog.selectedFormat, customArchiveNameField.text)
+                backend.compressItemAdvanced(
+                    root.targetPath,
+                    customArchiveDialog.selectedFormat,
+                    customArchiveNameField.text,
+                    customArchiveDialog.selectedLevel,
+                    customArchiveDialog.encryptEnabled ? customArchivePasswordField.text : "",
+                    customArchiveDialog.encryptEnabled && customArchiveDialog.encryptNames
+                )
             }
         }
     }

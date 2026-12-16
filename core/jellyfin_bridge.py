@@ -157,6 +157,7 @@ class JellyfinBridge:
         self._path_map = self._load_cache()
         self._server_online = True
         self._last_fail_ts = 0.0
+        self._sync_cooldown_map = {}
 
     def _load_cache(self) -> dict:
         if self.cache_file.exists():
@@ -617,14 +618,27 @@ class JellyfinBridge:
 
         return None
 
-    def sync_directory_items_sync(self, folder_path: str, local_entries: list) -> dict:
+    def is_folder_in_sync_cooldown(self, folder_path: str, cooldown_sec: float = 300.0) -> bool:
+        if not folder_path:
+            return False
+        norm = os.path.abspath(folder_path)
+        last_ts = self._sync_cooldown_map.get(norm, 0.0)
+        return (time.time() - last_ts) < cooldown_sec
+
+    def clear_sync_cooldowns(self):
+        self._sync_cooldown_map.clear()
+
+    def sync_directory_items_sync(self, folder_path: str, local_entries: list, force: bool = False) -> dict:
         if not self._can_attempt_network():
             return {}
+        folder_abs = os.path.abspath(folder_path)
+        if not force and self.is_folder_in_sync_cooldown(folder_abs, cooldown_sec=180.0):
+            return {}
+        self._sync_cooldown_map[folder_abs] = time.time()
+
         uid = self.ensure_user_id()
         if not uid:
             return {}
-
-        folder_abs = os.path.abspath(folder_path)
         folder_name = Path(folder_abs).name
         local_video_files = {
             os.path.abspath(e["path"]): e["name"]

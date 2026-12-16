@@ -71,6 +71,30 @@ ApplicationWindow {
         settingsDialog.open()
     }
 
+    function openNewItemDialog(itemType) {
+        var defaults = {
+            "folder": { title: "📁 Create New Folder", name: "New Folder" },
+            "txt": { title: "📄 Create Text Document", name: "New Text Document.txt" },
+            "py": { title: "🐍 Create Python Script", name: "main.py" },
+            "rs": { title: "🦀 Create Rust Source", name: "main.rs" },
+            "json": { title: "📋 Create JSON File", name: "config.json" },
+            "link": { title: "🔗 Create Symbolic Link", name: "New Link" },
+            "empty": { title: "◻️ Create Empty File", name: "new_file" }
+        }
+        var d = defaults[itemType] || { title: "Create New Item", name: "new_file" }
+        newItemDialog.itemType = itemType
+        newItemDialog.dialogTitleText = d.title
+        newItemNameInput.text = d.name
+        newItemDialog.open()
+        newItemNameInput.forceActiveFocus()
+        var dotIdx = d.name.lastIndexOf(".")
+        if (itemType !== "folder" && dotIdx > 0) {
+            newItemNameInput.select(0, dotIdx)
+        } else {
+            newItemNameInput.selectAll()
+        }
+    }
+
     SettingsDialog {
         id: settingsDialog
     }
@@ -80,7 +104,7 @@ ApplicationWindow {
         root.activeFocusItem.toString().indexOf("TextField") !== -1 ||
         root.activeFocusItem.toString().indexOf("TextArea") !== -1
     )
-    readonly property bool isModalOpen: conflictDialog.visible || renameConflictDialog.visible || settingsDialog.visible || centralFileView.hasOpenModal
+    readonly property bool isModalOpen: conflictDialog.visible || renameConflictDialog.visible || newItemDialog.visible || archivePasswordDialog.visible || archivePeekDialog.visible || settingsDialog.visible || centralFileView.hasOpenModal
 
     Connections {
         target: backend
@@ -103,6 +127,18 @@ ApplicationWindow {
         function onToastMessage(msg) {
             root.activeToastText = msg
             toastTimer.restart()
+        }
+        function onArchivePasswordRequired(archivePath, mode, destDir, errMsg) {
+            archivePasswordDialog.archivePath = archivePath
+            archivePasswordDialog.extractMode = mode
+            archivePasswordDialog.destDir = destDir
+            archivePasswordDialog.errorMsg = errMsg || "This archive is password-protected."
+            archivePwdInput.text = ""
+            archivePasswordDialog.open()
+            archivePwdInput.forceActiveFocus()
+        }
+        function onArchiveContentsReady(archivePath, peekData) {
+            archivePeekDialog.loadPeekData(peekData)
         }
         function onRenameConflictDetected(originalPath, desiredName, conflictingPath) {
             renameConflictDialog.originalPath = originalPath
@@ -1359,6 +1395,214 @@ ApplicationWindow {
                         radius: Theme.radiusMedium
                     }
                 }
+            }
+        }
+    }
+
+    // Create New File / Folder Name Dialog
+    Dialog {
+        id: newItemDialog
+        title: "Create New Item"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(Math.round(390 * Theme.scaleFactor), root.width - 24)
+        padding: 16
+
+        property string itemType: "folder"
+        property string dialogTitleText: "📁 Create New Folder"
+
+        background: Rectangle {
+            color: Theme.bgSurface
+            border.color: Theme.accent
+            border.width: 1
+            radius: Theme.radiusLarge
+        }
+
+        header: Rectangle {
+            implicitHeight: Math.round(42 * Theme.scaleFactor)
+            height: implicitHeight
+            color: Theme.bgCard
+            radius: Theme.radiusLarge
+            Text {
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                text: newItemDialog.dialogTitleText
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeMedium
+                font.bold: true
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 12
+
+            TextField {
+                id: newItemNameInput
+                Layout.fillWidth: true
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeNormal
+                selectByMouse: true
+                onAccepted: newItemDialog.accept()
+                background: Rectangle {
+                    implicitHeight: Math.round(32 * Theme.scaleFactor)
+                    color: Theme.bgCard
+                    radius: Theme.radiusSmall
+                    border.color: newItemNameInput.activeFocus ? Theme.accent : Theme.borderDim
+                    border.width: 1
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+
+                Button {
+                    text: "Cancel"
+                    onClicked: newItemDialog.reject()
+                    contentItem: Text { text: parent.text; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeNormal; horizontalAlignment: Text.AlignHCenter }
+                    background: Rectangle {
+                        implicitWidth: Math.round(78 * Theme.scaleFactor)
+                        implicitHeight: Math.round(32 * Theme.scaleFactor)
+                        color: parent.hovered ? Theme.bgHover : "transparent"
+                        border.color: Theme.borderDim
+                        radius: Theme.radiusSmall
+                    }
+                }
+
+                Button {
+                    text: "Create"
+                    enabled: newItemNameInput.text.trim() !== ""
+                    onClicked: newItemDialog.accept()
+                    contentItem: Text { text: parent.text; color: parent.enabled ? "#ffffff" : Theme.textTertiary; font.bold: true; font.pixelSize: Theme.fontSizeNormal; horizontalAlignment: Text.AlignHCenter }
+                    background: Rectangle {
+                        implicitWidth: Math.round(88 * Theme.scaleFactor)
+                        implicitHeight: Math.round(32 * Theme.scaleFactor)
+                        color: parent.enabled ? (parent.hovered ? Theme.accentHover : Theme.accent) : Theme.bgCard
+                        radius: Theme.radiusSmall
+                    }
+                }
+            }
+        }
+
+        onAccepted: {
+            if (backend && newItemNameInput.text.trim() !== "") {
+                backend.createItem(newItemDialog.itemType, newItemNameInput.text.trim())
+            }
+        }
+    }
+
+    ArchivePeekDialog {
+        id: archivePeekDialog
+    }
+
+    // Encrypted Archive Password Prompt Dialog
+    Dialog {
+        id: archivePasswordDialog
+        title: "Encrypted Archive"
+        modal: true
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(Math.round(410 * Theme.scaleFactor), root.width - 24)
+        padding: 16
+
+        property string archivePath: ""
+        property string extractMode: "here"
+        property string destDir: ""
+        property string errorMsg: ""
+
+        background: Rectangle {
+            color: Theme.bgSurface
+            border.color: "#f59e0b"
+            border.width: 1
+            radius: Theme.radiusLarge
+        }
+
+        header: Rectangle {
+            implicitHeight: Math.round(42 * Theme.scaleFactor)
+            height: implicitHeight
+            color: Theme.bgCard
+            radius: Theme.radiusLarge
+            Text {
+                anchors.left: parent.left
+                anchors.leftMargin: 16
+                anchors.verticalCenter: parent.verticalCenter
+                text: "🔒 Password Required"
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeMedium
+                font.bold: true
+            }
+        }
+
+        contentItem: ColumnLayout {
+            spacing: 10
+
+            Text {
+                Layout.fillWidth: true
+                text: archivePasswordDialog.errorMsg
+                color: Theme.textSecondary
+                font.pixelSize: Theme.fontSizeSmall
+                wrapMode: Text.WordWrap
+            }
+
+            TextField {
+                id: archivePwdInput
+                Layout.fillWidth: true
+                placeholderText: "Enter archive password..."
+                echoMode: TextInput.Password
+                color: Theme.textPrimary
+                font.pixelSize: Theme.fontSizeNormal
+                selectByMouse: true
+                onAccepted: archivePasswordDialog.accept()
+                background: Rectangle {
+                    implicitHeight: Math.round(32 * Theme.scaleFactor)
+                    color: Theme.bgCard
+                    radius: Theme.radiusSmall
+                    border.color: archivePwdInput.activeFocus ? Theme.accent : Theme.borderDim
+                }
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                Item { Layout.fillWidth: true }
+
+                Button {
+                    text: "Cancel"
+                    onClicked: archivePasswordDialog.reject()
+                    contentItem: Text { text: parent.text; color: Theme.textSecondary; font.pixelSize: Theme.fontSizeSmall; horizontalAlignment: Text.AlignHCenter }
+                    background: Rectangle {
+                        implicitWidth: Math.round(78 * Theme.scaleFactor)
+                        implicitHeight: Math.round(32 * Theme.scaleFactor)
+                        color: parent.hovered ? Theme.bgHover : "transparent"
+                        border.color: Theme.borderDim
+                        radius: Theme.radiusSmall
+                    }
+                }
+
+                Button {
+                    text: "🔓 Unlock & Extract"
+                    enabled: archivePwdInput.text.length > 0
+                    onClicked: archivePasswordDialog.accept()
+                    contentItem: Text { text: parent.text; color: parent.enabled ? "#ffffff" : Theme.textTertiary; font.bold: true; font.pixelSize: Theme.fontSizeSmall; horizontalAlignment: Text.AlignHCenter }
+                    background: Rectangle {
+                        implicitWidth: Math.round(140 * Theme.scaleFactor)
+                        implicitHeight: Math.round(32 * Theme.scaleFactor)
+                        color: parent.enabled ? (parent.hovered ? Theme.accentHover : Theme.accent) : Theme.bgCard
+                        radius: Theme.radiusSmall
+                    }
+                }
+            }
+        }
+
+        onAccepted: {
+            if (backend && archivePasswordDialog.archivePath !== "") {
+                backend.extractArchiveWithPassword(
+                    archivePasswordDialog.archivePath,
+                    archivePasswordDialog.extractMode,
+                    archivePasswordDialog.destDir,
+                    archivePwdInput.text
+                )
             }
         }
     }

@@ -30,6 +30,7 @@ from core.picker_context import PickerContext
 from core.portal_service import SystemIntegrationBridge, install_desktop_and_set_default, is_default_file_manager
 from core.jellyfin_bridge import JellyfinBridge, JellyfinSignals, JellyfinFolderSyncTask, post_jellyfin_playback_event
 from core.airing_tracker import AiringTracker
+from core.debug_profiler import PERF
 
 import pwd
 import grp
@@ -539,6 +540,7 @@ class AsyncWorkerSignals(QObject):
     multiSelectionSizeReady = Signal(str, object, int, int)
     trashSizeReady = Signal(object, int)
     recentEntriesReady = Signal(list)
+    favoritesEntriesReady = Signal(list)
     mediaInfoReady = Signal(str, dict)
     mpvProgressUpdated = Signal(str, float, float, bool)
     mpvExternalSubDetected = Signal(str, str)
@@ -548,6 +550,9 @@ class AsyncWorkerSignals(QObject):
     iconGalleryReady = Signal(list)
     archiveProgress = Signal(float, str)
     archiveFinished = Signal(bool, str, list)
+    archivePasswordRequired = Signal(str, str, str, str)
+    archiveContentsReady = Signal(str, dict)
+    fileHashesReady = Signal(str, dict)
     mediaHubSectionsReady = Signal(list)
     storageAnalyzerReady = Signal(str, list, object)
     episodeQuickDetailsReady = Signal(str, str, str, bool)
@@ -558,20 +563,32 @@ class AsyncWorkerSignals(QObject):
 
 
 class ArchiveTask(QRunnable):
-    """Background multi-file/folder compressor with real-time progress reporting."""
-    def __init__(self, target_paths: list, dest_archive_path: Path, archive_format: str, signals):
+    """Background multi-file/folder compressor with WinRAR-style compression levels & AES-256 encryption."""
+    def __init__(
+        self,
+        target_paths: list,
+        dest_archive_path: Path,
+        archive_format: str,
+        signals,
+        compression_level: int = 5,
+        password: str = "",
+        encrypt_names: bool = False
+    ):
         super().__init__()
         self.target_paths = [Path(p) for p in target_paths if os.path.exists(p)]
         self.dest_archive_path = dest_archive_path
         self.archive_format = archive_format
         self.signals = signals
+        self.compression_level = max(0, min(9, int(compression_level)))
+        self.password = str(password or "")
+        self.encrypt_names = bool(encrypt_names)
 
     def run(self):
         import zipfile
         import tarfile
 
         if not self.target_paths:
-            self.signals.archiveFinished.emit(False, "No valid files selected to compress.")
+            self.signals.archiveFinished.emit(False, "No valid files selected to compress.", [])
             return
 
         try:
@@ -600,23 +617,55 @@ class ArchiveTask(QRunnable):
 
             self.signals.archiveProgress.emit(0.02, f"Creating {self.dest_archive_path.name}...")
 
-            if self.archive_format == "7z" and shutil.which("7z"):
-                cmd = ["7z", "a", str(self.dest_archive_path)] + [str(p) for p in self.target_paths]
+            if self.archive_format == "7z":
+                if not shutil.which("7z"):
+                    raise RuntimeError("Install '7zip' (7z) to create .7z archives")
+                cmd = ["7z", "a", f"-mx={self.compression_level}"]
+                if self.password:
+                    cmd.append(f"-p{self.password}")
+                    if self.encrypt_names:
+                        cmd.append("-mhe=on")
+                cmd.append(str(self.dest_archive_path))
+                cmd.extend([str(p) for p in self.target_paths])
                 self.signals.archiveProgress.emit(0.4, f"Compressing {self.dest_archive_path.name} (7z)...")
                 res = subprocess.run(cmd, capture_output=True, text=True)
                 if res.returncode != 0:
-                    raise RuntimeError(res.stderr.strip() or "7z failed")
+                    raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "7z failed")
             elif self.archive_format == "zip":
-                with zipfile.ZipFile(str(self.dest_archive_path), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-                    for d_path, rel_arc in empty_dirs:
-                        zf.writestr(rel_arc.rstrip("/") + "/", "")
-                        processed += 1
-                        self.signals.archiveProgress.emit(processed / total_items, f"Packing {rel_arc}")
-                    for f_path, rel_arc in file_items:
-                        if f_path.exists():
-                            zf.write(str(f_path), arcname=rel_arc)
-                        processed += 1
-                        self.signals.archiveProgress.emit(processed / total_items, f"Compressing {f_path.name}")
+                if self.password:
+                    if shutil.which("7z"):
+                        cmd = [
+                            "7z", "a", "-tzip", "-mem=AES256",
+                            f"-mx={self.compression_level}",
+                            f"-p{self.password}",
+                            str(self.dest_archive_path)
+                        ] + [str(p) for p in self.target_paths]
+                        self.signals.archiveProgress.emit(0.4, f"Encrypting {self.dest_archive_path.name} (AES-256)...")
+                        res = subprocess.run(cmd, capture_output=True, text=True)
+                        if res.returncode != 0:
+                            raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "7z zip encryption failed")
+                    elif shutil.which("zip"):
+                        base_cwd = str(self.target_paths[0].parent)
+                        rel_names = [os.path.relpath(str(p), base_cwd) for p in self.target_paths]
+                        cmd = ["zip", "-r", f"-{self.compression_level}", "-P", self.password, str(self.dest_archive_path)] + rel_names
+                        self.signals.archiveProgress.emit(0.4, f"Encrypting {self.dest_archive_path.name} (zip)...")
+                        res = subprocess.run(cmd, cwd=base_cwd, capture_output=True, text=True)
+                        if res.returncode != 0:
+                            raise RuntimeError(res.stderr.strip() or "zip encryption failed")
+                    else:
+                        raise RuntimeError("Install '7zip' (7z) or 'zip' to create encrypted .zip archives")
+                else:
+                    comp_mode = zipfile.ZIP_STORED if self.compression_level == 0 else zipfile.ZIP_DEFLATED
+                    with zipfile.ZipFile(str(self.dest_archive_path), "w", compression=comp_mode, compresslevel=self.compression_level) as zf:
+                        for d_path, rel_arc in empty_dirs:
+                            zf.writestr(rel_arc.rstrip("/") + "/", "")
+                            processed += 1
+                            self.signals.archiveProgress.emit(processed / total_items, f"Packing {rel_arc}")
+                        for f_path, rel_arc in file_items:
+                            if f_path.exists():
+                                zf.write(str(f_path), arcname=rel_arc)
+                            processed += 1
+                            self.signals.archiveProgress.emit(processed / total_items, f"Compressing {f_path.name}")
             else:
                 mode_str = "w:xz" if self.archive_format == "tar.xz" else "w:gz"
                 with tarfile.open(str(self.dest_archive_path), mode_str) as tf:
@@ -631,7 +680,8 @@ class ArchiveTask(QRunnable):
                         processed += 1
                         self.signals.archiveProgress.emit(processed / total_items, f"Compressing {f_path.name}")
 
-            self.signals.archiveFinished.emit(True, f"✔ Created archive: {self.dest_archive_path.name}", [str(self.dest_archive_path)])
+            enc_tag = " 🔒" if self.password else ""
+            self.signals.archiveFinished.emit(True, f"✔ Created archive{enc_tag}: {self.dest_archive_path.name}", [str(self.dest_archive_path)])
         except Exception as e:
             try:
                 if self.dest_archive_path.exists():
@@ -642,12 +692,21 @@ class ArchiveTask(QRunnable):
 
 
 class ExtractTask(QRunnable):
-    """Background archive extractor supporting ZIP, TAR/GZ/BZ2/XZ, 7Z, and RAR with progress."""
-    def __init__(self, archive_path: Path, dest_dir: Path, signals):
+    """Background archive extractor supporting ZIP, TAR/GZ/BZ2/XZ, 7Z, and RAR with encrypted archive detection."""
+    def __init__(self, archive_path: Path, dest_dir: Path, signals, mode: str = "here", password: str = ""):
         super().__init__()
         self.archive_path = archive_path
         self.dest_dir = dest_dir
         self.signals = signals
+        self.mode = mode
+        self.password = str(password or "")
+
+    def _is_password_error(self, text: str) -> bool:
+        low = str(text or "").lower()
+        return any(k in low for k in (
+            "wrong password", "bad password", "encrypted", "enter password",
+            "password is required", "incorrect password", "data error in encrypted"
+        ))
 
     def run(self):
         import zipfile
@@ -675,19 +734,55 @@ class ExtractTask(QRunnable):
                     zf_ctx = zipfile.ZipFile(str(self.archive_path), "r")
                 with zf_ctx as zf:
                     members = zf.infolist()
-                    total = max(1, len(members))
-                    for idx, m in enumerate(members, 1):
-                        if not _is_safe_extract_path(self.dest_dir, m.filename):
-                            raise RuntimeError(f"Blocked unsafe path in archive: {m.filename}")
-                        extracted_p = zf.extract(m, str(self.dest_dir))
-                        unix_attr = m.external_attr >> 16
-                        if unix_attr and os.path.exists(extracted_p) and not os.path.islink(extracted_p):
+                    is_encrypted = any((m.flag_bits & 0x1) for m in members)
+                    if is_encrypted and not self.password:
+                        self.signals.archiveFinished.emit(False, "", [])
+                        self.signals.archivePasswordRequired.emit(
+                            str(self.archive_path), self.mode, str(self.dest_dir),
+                            "This ZIP archive is password-protected."
+                        )
+                        return
+                    if is_encrypted and shutil.which("7z"):
+                        self.signals.archiveProgress.emit(0.4, f"Decrypting & extracting {self.archive_path.name}...")
+                        res = subprocess.run(
+                            ["7z", "x", "-y", f"-p{self.password}", f"-o{self.dest_dir}", str(self.archive_path)],
+                            capture_output=True, text=True
+                        )
+                        if res.returncode != 0:
+                            err_out = (res.stderr or "") + "\n" + (res.stdout or "")
+                            if self._is_password_error(err_out):
+                                self.signals.archiveFinished.emit(False, "", [])
+                                self.signals.archivePasswordRequired.emit(
+                                    str(self.archive_path), self.mode, str(self.dest_dir),
+                                    "Incorrect password. Please try again."
+                                )
+                                return
+                            raise RuntimeError(res.stderr.strip() or "7z extraction failed")
+                    else:
+                        total = max(1, len(members))
+                        pwd_bytes = self.password.encode("utf-8") if self.password else None
+                        for idx, m in enumerate(members, 1):
+                            if not _is_safe_extract_path(self.dest_dir, m.filename):
+                                raise RuntimeError(f"Blocked unsafe path in archive: {m.filename}")
                             try:
-                                os.chmod(extracted_p, unix_attr & 0o777)
-                            except OSError:
-                                pass
-                        if idx % 5 == 0 or idx == total:
-                            self.signals.archiveProgress.emit(idx / total, f"Extracting {m.filename}")
+                                extracted_p = zf.extract(m, str(self.dest_dir), pwd=pwd_bytes)
+                            except RuntimeError as re_err:
+                                if self._is_password_error(str(re_err)):
+                                    self.signals.archiveFinished.emit(False, "", [])
+                                    self.signals.archivePasswordRequired.emit(
+                                        str(self.archive_path), self.mode, str(self.dest_dir),
+                                        "Incorrect password or AES-256 ZIP (install '7zip' for AES-256)."
+                                    )
+                                    return
+                                raise
+                            unix_attr = m.external_attr >> 16
+                            if unix_attr and os.path.exists(extracted_p) and not os.path.islink(extracted_p):
+                                try:
+                                    os.chmod(extracted_p, unix_attr & 0o777)
+                                except OSError:
+                                    pass
+                            if idx % 5 == 0 or idx == total:
+                                self.signals.archiveProgress.emit(idx / total, f"Extracting {m.filename}")
             elif tarfile.is_tarfile(str(self.archive_path)) or any(name_lower.endswith(x) for x in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
                 with tarfile.open(str(self.archive_path), "r:*") as tf:
                     members = tf.getmembers()
@@ -704,20 +799,40 @@ class ExtractTask(QRunnable):
             elif name_lower.endswith(".7z") or name_lower.endswith(".rar"):
                 if shutil.which("7z"):
                     self.signals.archiveProgress.emit(0.4, f"Extracting {self.archive_path.name} via 7z...")
-                    res = subprocess.run(["7z", "x", "-y", f"-o{self.dest_dir}", str(self.archive_path)], capture_output=True, text=True)
+                    pwd_arg = f"-p{self.password}"
+                    res = subprocess.run(
+                        ["7z", "x", "-y", pwd_arg, f"-o{self.dest_dir}", str(self.archive_path)],
+                        capture_output=True, text=True
+                    )
                     if res.returncode != 0:
+                        err_out = (res.stderr or "") + "\n" + (res.stdout or "")
+                        if self._is_password_error(err_out):
+                            self.signals.archiveFinished.emit(False, "", [])
+                            msg = "Incorrect password. Please try again." if self.password else "This archive is password-protected."
+                            self.signals.archivePasswordRequired.emit(str(self.archive_path), self.mode, str(self.dest_dir), msg)
+                            return
                         raise RuntimeError(res.stderr.strip() or "7z extraction failed")
                 elif shutil.which("unrar") and name_lower.endswith(".rar"):
                     self.signals.archiveProgress.emit(0.4, f"Extracting {self.archive_path.name} via unrar...")
-                    res = subprocess.run(["unrar", "x", "-y", str(self.archive_path), str(self.dest_dir) + "/"], capture_output=True, text=True)
+                    pwd_arg = f"-p{self.password}" if self.password else "-p-"
+                    res = subprocess.run(
+                        ["unrar", "x", "-y", pwd_arg, str(self.archive_path), str(self.dest_dir) + "/"],
+                        capture_output=True, text=True
+                    )
                     if res.returncode != 0:
+                        err_out = (res.stderr or "") + "\n" + (res.stdout or "")
+                        if self._is_password_error(err_out):
+                            self.signals.archiveFinished.emit(False, "", [])
+                            msg = "Incorrect password. Please try again." if self.password else "This RAR archive is password-protected."
+                            self.signals.archivePasswordRequired.emit(str(self.archive_path), self.mode, str(self.dest_dir), msg)
+                            return
                         raise RuntimeError(res.stderr.strip() or "unrar extraction failed")
                 elif shutil.which("bsdtar"):
                     res = subprocess.run(["bsdtar", "-xf", str(self.archive_path), "-C", str(self.dest_dir)], capture_output=True, text=True)
                     if res.returncode != 0:
                         raise RuntimeError(res.stderr.strip() or "bsdtar extraction failed")
                 else:
-                    raise RuntimeError("Install 'p7zip' (7z) or 'unrar' to extract .7z/.rar archives")
+                    raise RuntimeError("Install '7zip' (7z) or 'unrar' to extract .7z/.rar archives")
             else:
                 shutil.unpack_archive(str(self.archive_path), str(self.dest_dir))
 
@@ -896,6 +1011,13 @@ class MpvSessionMonitorTask(QRunnable):
                             eof_reached = False
                             last_recorded_sub = ""
                             file_switch_ts = time.time()
+
+                            # Remove any external subtitles carried over from the previous episode before loading new ones
+                            tracks_prev = self._query_ipc_property(s, "track-list", 7)
+                            if isinstance(tracks_prev, list):
+                                for tr in tracks_prev:
+                                    if isinstance(tr, dict) and tr.get("type") == "sub" and tr.get("external") is True and tr.get("id") is not None:
+                                        self._send_ipc_command(s, ["sub-remove", int(tr["id"])], 8)
 
                             # Load saved subtitle and any matching external subtitles for the newly switched episode (deduplicated)
                             saved_next = self.get_progress_func(active_file) if callable(self.get_progress_func) else {}
@@ -1237,6 +1359,58 @@ def _sort_langs_arabic_first(lang_codes: list) -> list:
             return (9, code)
         return (3, code)
     return sorted(unique, key=_prio)
+
+
+class ImageInfoTask(QRunnable):
+    """Lightweight image metadata extractor (format/codec, resolution, color mode, compression)."""
+    def __init__(self, file_path_str: str, signals):
+        super().__init__()
+        self.file_path_str = file_path_str
+        self.signals = signals
+
+    def run(self):
+        from PIL import Image
+        info = {
+            "resolution": "N/A",
+            "codec": Path(self.file_path_str).suffix.upper().lstrip(".") or "IMAGE",
+            "color_profile": "N/A",
+            "compression": "N/A"
+        }
+        try:
+            file_sz = max(1, os.path.getsize(self.file_path_str))
+            with Image.open(self.file_path_str) as im:
+                w, h = im.size
+                fmt = str(im.format or info["codec"]).upper()
+                mode = str(im.mode or "RGB")
+                info["resolution"] = f"{w}x{h}"
+                info["codec"] = fmt
+                info["color_profile"] = mode
+
+                bpp_map = {"1": 0.125, "L": 1, "P": 1, "RGB": 3, "RGBA": 4, "CMYK": 4, "YCbCr": 3, "I": 4, "F": 4}
+                raw_bytes = max(1.0, float(w * h) * bpp_map.get(mode, 3.0))
+                ratio = raw_bytes / float(file_sz)
+                ratio_str = f"{ratio:.1f}:1" if ratio >= 1.05 else "Uncompressed"
+
+                meta = im.info or {}
+                comp_parts = []
+                if fmt in ("JPEG", "JPG"):
+                    comp_parts.append("Lossy (Progressive)" if meta.get("progressive") else "Lossy (Baseline)")
+                elif fmt == "PNG":
+                    comp_parts.append("Lossless (Interlaced)" if meta.get("interlace") else "Lossless (Deflate)")
+                elif fmt == "WEBP":
+                    comp_parts.append("Lossless" if meta.get("lossless") else "Lossy")
+                elif fmt == "GIF":
+                    comp_parts.append("Lossless (LZW)")
+                elif fmt == "BMP":
+                    comp_parts.append("Uncompressed")
+                elif meta.get("compression"):
+                    comp_parts.append(str(meta.get("compression")))
+
+                comp_parts.append(ratio_str)
+                info["compression"] = " • ".join(comp_parts)
+        except Exception:
+            pass
+        self.signals.mediaInfoReady.emit(self.file_path_str, info)
 
 
 class MediaInfoTask(QRunnable):
@@ -1939,6 +2113,7 @@ class MediaHubBuilderTask(QRunnable):
         # 1. Continue Watching (Merge Jellyfin Resume + Local In-Progress)
         cw_map = {}
         if self.backend.jf_bridge.is_enabled:
+            self.backend._last_internal_progress_ts = time.time()
             for loc_p, meta in self.backend.jf_bridge.fetch_resume_items_sync():
                 if not meta.get("watched", False) and (meta.get("progress", 0.0) > 0.01 or meta.get("position", 0.0) > 10.0):
                     cw_map[loc_p] = {
@@ -2420,6 +2595,9 @@ class FileManagerBackend(QObject):
     iconGalleryChanged = Signal()
     toastMessage = Signal(str)
     compressionProgressChanged = Signal()
+    archivePasswordRequired = Signal(str, str, str, str)
+    archiveContentsReady = Signal(str, dict)
+    fileHashesReady = Signal(str, dict)
     jellyfinConfigChanged = Signal()
     anonymousModeChanged = Signal()
     mediaHubDataChanged = Signal()
@@ -2533,6 +2711,9 @@ class FileManagerBackend(QObject):
         self.config_mgr.set("anonymous_mode", False)
         self._media_hub_sections = []
         self._is_loading_media_hub = False
+        self._media_hub_build_in_flight = False
+        self._media_hub_rebuild_pending = False
+        self._last_internal_progress_ts = 0.0
         self._available_seasons = []
         self._selected_season = -1
         self._all_loaded_entries = []
@@ -2604,6 +2785,7 @@ class FileManagerBackend(QObject):
         self.signals.multiSelectionSizeReady.connect(self._on_multi_selection_size_ready)
         self.signals.trashSizeReady.connect(self._on_trash_size_ready)
         self.signals.recentEntriesReady.connect(self._on_recent_entries_ready)
+        self.signals.favoritesEntriesReady.connect(self._on_favorites_entries_ready)
         self.signals.mediaInfoReady.connect(self._on_media_info_ready)
         self.signals.mpvProgressUpdated.connect(self._on_mpv_progress_updated)
         self.signals.mpvExternalSubDetected.connect(self._on_mpv_external_sub_detected)
@@ -2613,6 +2795,9 @@ class FileManagerBackend(QObject):
         self.signals.iconGalleryReady.connect(self._on_icon_gallery_ready)
         self.signals.archiveProgress.connect(self._on_archive_progress)
         self.signals.archiveFinished.connect(self._on_archive_finished)
+        self.signals.archivePasswordRequired.connect(self.archivePasswordRequired.emit)
+        self.signals.archiveContentsReady.connect(self.archiveContentsReady.emit)
+        self.signals.fileHashesReady.connect(self.fileHashesReady.emit)
         self.signals.mediaHubSectionsReady.connect(self._on_media_hub_sections_ready)
         self.signals.storageAnalyzerReady.connect(self._on_storage_analyzer_ready)
         self.signals.episodeQuickDetailsReady.connect(self._on_episode_quick_details_ready)
@@ -2660,11 +2845,11 @@ class FileManagerBackend(QObject):
             self._jf_poll_in_flight = False
             self._jf_bg_scan_cursor = 0
             self.jf_auto_sync_timer = QTimer(self)
-            self.jf_auto_sync_timer.setInterval(12000)
+            self.jf_auto_sync_timer.setInterval(60000)
             self.jf_auto_sync_timer.timeout.connect(self._on_auto_jellyfin_poll)
             self.jf_auto_sync_timer.start()
             if self._launched_as_mediahub:
-                QTimer.singleShot(1500, self._on_auto_jellyfin_poll)
+                QTimer.singleShot(2500, self._on_auto_jellyfin_poll)
 
             self.airing_timer = QTimer(self)
             self.airing_timer.setInterval(60000)
@@ -3346,6 +3531,168 @@ class FileManagerBackend(QObject):
         except Exception:
             return {}
 
+    @Slot(str)
+    def calculateFileHashes(self, file_path_str: str):
+        if not file_path_str or not os.path.isfile(file_path_str):
+            return
+        abs_p = os.path.abspath(file_path_str)
+
+        def _hash_worker():
+            try:
+                h_md5 = hashlib.md5()
+                h_sha256 = hashlib.sha256()
+                with open(abs_p, "rb") as f:
+                    while True:
+                        chunk = f.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h_md5.update(chunk)
+                        h_sha256.update(chunk)
+                self.signals.fileHashesReady.emit(abs_p, {
+                    "md5": h_md5.hexdigest(),
+                    "sha256": h_sha256.hexdigest()
+                })
+            except Exception as e:
+                self.signals.fileHashesReady.emit(abs_p, {
+                    "md5": f"Error: {e}",
+                    "sha256": ""
+                })
+
+        self._run_bg_task(_hash_worker)
+
+    @staticmethod
+    def _parse_anime_rename_metadata(filename: str) -> dict:
+        stem = Path(filename).stem
+        ext = Path(filename).suffix
+
+        crc_match = re.search(r'\[([a-fA-F0-9]{8})\]', stem)
+        crc = crc_match.group(1).upper() if crc_match else ""
+
+        res_match = re.search(r'(?i)\b(2160p|1440p|1080p|720p|480p|360p|4k|8k|uhd|fhd|hd)\b', stem)
+        resolution = res_match.group(1).upper() if res_match else ""
+
+        src_match = re.search(r'(?i)\b(bluray|bdrip|bd|web-dl|webrip|web|hdtv|dvdrip|dvd)\b', stem)
+        source = src_match.group(1).upper() if src_match else ""
+
+        codec_match = re.search(r'(?i)\b(x265|x264|hevc|h\.?265|h\.?264|av1|vp9|10bit|8bit)\b', stem)
+        codec = codec_match.group(1).upper() if codec_match else ""
+
+        group_match = re.match(r'^\[([^\]]+)\]', stem)
+        group = group_match.group(1).strip() if group_match else ""
+
+        clean = stem
+        if crc_match:
+            clean = clean.replace(crc_match.group(0), "")
+        clean = re.sub(r'(?i)\b(2160p|1080p|720p|480p|4k|x265|x264|hevc|av1|bluray|web-dl|webrip|10bit|dual\s?audio)\b', '', clean)
+
+        ep_num = None
+        m = re.search(r'(?i)(?:s\d{1,2})?[ex](\d{1,4})', clean)
+        if m:
+            ep_num = int(m.group(1))
+        if ep_num is None:
+            m = re.search(r'(?i)(?:episode|ep|حلقة)[\s_.-]*(\d{1,4})', clean)
+            if m:
+                ep_num = int(m.group(1))
+        if ep_num is None:
+            m = re.search(r'-\s*0*(\d{1,4})(?:v\d)?', clean)
+            if m:
+                ep_num = int(m.group(1))
+        if ep_num is None:
+            matches = re.findall(r'(?<!\d)0*(\d{1,4})(?!\d)', clean)
+            if matches:
+                ep_num = int(matches[-1])
+
+        return {
+            "ep": ep_num,
+            "res": resolution,
+            "source": source,
+            "codec": codec,
+            "crc": crc,
+            "group": group,
+            "stem": stem,
+            "ext": ext
+        }
+
+    @Slot(list, str, str, int, bool, result=list)
+    def previewBatchRename(self, paths_list: list, pattern: str, custom_title: str, season: int, strip_group: bool) -> list:
+        valid_paths = [Path(p) for p in (paths_list or []) if p and os.path.exists(p)]
+        if not valid_paths:
+            return []
+
+        def _nat_key(p_obj: Path):
+            return [int(c) if c.isdigit() else c for c in re.split(r'(\d+)', p_obj.name.lower())]
+
+        valid_paths.sort(key=_nat_key)
+        pat = (pattern or "{title} S{season:02d}E{ep:02d}{ext}").strip()
+        s_num = max(0, int(season))
+
+        out = []
+        for idx, p_obj in enumerate(valid_paths):
+            raw_title = custom_title.strip() if custom_title and custom_title.strip() else p_obj.parent.name
+            if strip_group:
+                raw_title = re.sub(r'\[[^\]]*\]', '', raw_title).strip()
+            meta = self._parse_anime_rename_metadata(p_obj.name)
+            ep_val = meta["ep"] if meta["ep"] is not None else (idx + 1)
+            ext = "" if p_obj.is_dir() else meta["ext"]
+
+            mapping = {
+                "{title}": str(raw_title),
+                "{season}": str(s_num),
+                "{season:02d}": f"{s_num:02d}",
+                "{s}": str(s_num),
+                "{s:02d}": f"{s_num:02d}",
+                "{ep}": str(ep_val),
+                "{ep:02d}": f"{ep_val:02d}",
+                "{ep:03d}": f"{ep_val:03d}",
+                "{resolution}": meta["res"],
+                "{source}": meta["source"],
+                "{codec}": meta["codec"],
+                "{crc}": meta["crc"],
+                "{orig}": meta["stem"],
+                "{ext}": ext
+            }
+            new_name = pat
+            for k, v in mapping.items():
+                new_name = new_name.replace(k, str(v))
+            new_name = re.sub(r'\s+', ' ', new_name).strip()
+            new_name = new_name.replace(" [ ]", "").replace(" []", "").replace("()", "").strip()
+            if ext and not new_name.endswith(ext):
+                new_name += ext
+
+            out.append({
+                "orig_path": str(p_obj),
+                "orig_name": p_obj.name,
+                "new_name": new_name,
+                "changed": new_name != p_obj.name
+            })
+        return out
+
+    @Slot(list, result=int)
+    def executeBatchRename(self, rename_items: list) -> int:
+        success = 0
+        new_paths = []
+        for item in (rename_items or []):
+            try:
+                orig_p = Path(str(item.get("orig_path", "")))
+                new_n = str(item.get("new_name", "")).strip()
+                if not orig_p.exists() or not new_n or orig_p.name == new_n:
+                    continue
+                if "/" in new_n or "\\" in new_n or new_n in (".", ".."):
+                    continue
+                target_p = orig_p.with_name(new_n)
+                if target_p.exists():
+                    continue
+                orig_p.rename(target_p)
+                success += 1
+                new_paths.append(os.path.abspath(str(target_p)))
+            except Exception:
+                pass
+        if success > 0:
+            self._pending_highlight_paths = new_paths
+            self.toastMessage.emit(f"✔ Batch renamed {success} item(s)")
+            self.refresh()
+        return success
+
     @Slot(str, int, result=bool)
     def setItemPermissions(self, file_path_str: str, mode_int: int) -> bool:
         if not file_path_str or not os.path.exists(file_path_str):
@@ -3523,6 +3870,7 @@ class FileManagerBackend(QObject):
         if self._anonymous_mode:
             self._anonymous_mode = False
         self.config_mgr.set("anonymous_mode", False)
+        PERF.stop_and_dump()
 
     # ==========================================================================
     # Media Library Background Daemon Manager (systemd --user + fallback process)
@@ -3716,6 +4064,8 @@ class FileManagerBackend(QObject):
     def _on_progress_file_changed_externally(self, path_str: str):
         if os.path.exists(path_str) and path_str not in self.progress_watcher.files():
             self.progress_watcher.addPath(path_str)
+        if (time.time() - getattr(self, "_last_internal_progress_ts", 0.0)) < 1.8:
+            return
         self._progress_reload_debounce.start()
 
     def _apply_debounced_progress_reload(self):
@@ -3920,6 +4270,11 @@ class FileManagerBackend(QObject):
 
     @Slot()
     def refreshMediaHub(self):
+        if self._media_hub_build_in_flight:
+            self._media_hub_rebuild_pending = True
+            return
+        self._media_hub_build_in_flight = True
+        self._media_hub_rebuild_pending = False
         # Do NOT emit mediaHubDataChanged before MediaHubBuilderTask finishes, to prevent QML full-window redraw flashing!
         if not self._media_hub_sections and not self._is_loading_media_hub:
             self._is_loading_media_hub = True
@@ -3928,8 +4283,12 @@ class FileManagerBackend(QObject):
         self.thread_pool.start(task)
 
     def _on_media_hub_sections_ready(self, sections: list):
+        self._media_hub_build_in_flight = False
         was_loading = self._is_loading_media_hub
         self._is_loading_media_hub = False
+        if self._media_hub_rebuild_pending:
+            self._media_hub_rebuild_pending = False
+            QTimer.singleShot(150, self.refreshMediaHub)
         old_len = len(self._media_hub_sections)
         self._media_hub_sections = sections
 
@@ -4132,6 +4491,8 @@ class FileManagerBackend(QObject):
                                     is_d = entry.is_dir(follow_symlinks=True)
                                     if not is_d and Path(entry.name).suffix.lower() not in VIDEO_EXTS:
                                         continue
+                                    if self.jf_bridge.is_folder_in_sync_cooldown(lp, cooldown_sec=300.0):
+                                        break
                                     abs_p = os.path.abspath(entry.path)
                                     cached = self.jf_bridge.get_cached_item(abs_p)
                                     needs_meta = (not cached) or (not cached.get("poster")) or (not cached.get("title"))
@@ -4195,6 +4556,7 @@ class FileManagerBackend(QObject):
         if self.jf_bridge.is_enabled:
             self.jf_bridge._server_online = True
             self.jf_bridge._last_fail_ts = 0.0
+            self.jf_bridge.clear_sync_cooldowns()
             self.toastMessage.emit("🔄 Syncing latest progress & metadata with Jellyfin...")
         else:
             self.toastMessage.emit("⟳ Refreshed folder")
@@ -4571,16 +4933,6 @@ class FileManagerBackend(QObject):
                 cmd.append("--fs")
             if self._anonymous_mode:
                 cmd.append("--no-save-position-on-quit")
-            loaded_initial_subs = set()
-            ext_sub = saved.get("ext_sub", "")
-            if ext_sub and os.path.exists(ext_sub):
-                cmd.append(f"--sub-file={ext_sub}")
-                loaded_initial_subs.add(os.path.abspath(ext_sub))
-            for auto_sub in find_matching_external_subs_for_video(abs_clicked):
-                if auto_sub not in loaded_initial_subs:
-                    cmd.append(f"--sub-file={auto_sub}")
-                    loaded_initial_subs.add(auto_sub)
-
             _, is_movie_entity = self._check_path_in_media_library(abs_clicked)
             jf_cached_entity = self.jf_bridge.get_cached_item(abs_clicked) or {}
             parent_d_name = os.path.basename(os.path.dirname(abs_clicked)).lower()
@@ -4670,9 +5022,19 @@ class FileManagerBackend(QObject):
                 pass
 
             if str(playlist_m3u_or_file).endswith(".m3u8"):
+                # Never pass --sub-file globally on a playlist; media_daemon attaches per-episode subs via IPC!
                 cmd.append(f"--playlist={playlist_m3u_or_file}")
                 cmd.append(f"--playlist-start={start_idx}")
             else:
+                loaded_initial_subs = set()
+                ext_sub = saved.get("ext_sub", "")
+                if ext_sub and os.path.exists(ext_sub):
+                    cmd.append(f"--sub-file={ext_sub}")
+                    loaded_initial_subs.add(os.path.abspath(ext_sub))
+                for auto_sub in find_matching_external_subs_for_video(abs_clicked):
+                    if auto_sub not in loaded_initial_subs:
+                        cmd.append(f"--sub-file={auto_sub}")
+                        loaded_initial_subs.add(auto_sub)
                 if is_movie_playback:
                     clean_single_title = self.jf_bridge.format_iosd_media_title(
                         abs_clicked,
@@ -5313,9 +5675,10 @@ class FileManagerBackend(QObject):
         self.thread_pool.start(task)
 
     def _trigger_immediate_refresh(self):
-        self.refresh()
         if str(self._current_path) == "mediahub://":
             self.refreshMediaHub()
+        else:
+            self.refresh()
 
     def _on_dir_changed_externally(self, path):
         if path == str(self._current_path):
@@ -5685,64 +6048,73 @@ class FileManagerBackend(QObject):
         self.mediaLibraryStateChanged.emit()
         self._apply_saved_view_for_path("favorites://", default_view_override="details")
 
-        fav_items = self.getFavorites()
-        entries = []
-        for item in fav_items:
-            p_str = item.get("path", "")
-            if not p_str or not os.path.exists(p_str):
-                continue
-            p_obj = Path(p_str)
-            is_dir = p_obj.is_dir()
-            raw_size = 0
-            raw_mod = 0
-            raw_created = 0
-            size_str = "-"
-            mod_str = "-"
-            created_str = "-"
-            try:
-                st = p_obj.stat()
-                raw_mod = st.st_mtime
-                mod_str = datetime.fromtimestamp(raw_mod).strftime("%Y-%m-%d %H:%M")
-                raw_created = getattr(st, "st_birthtime", st.st_ctime)
-                created_str = datetime.fromtimestamp(raw_created).strftime("%Y-%m-%d %H:%M")
-                if not is_dir:
-                    raw_size = max(0, int(st.st_size))
-                    size_str = self._format_size(raw_size)
-                else:
-                    cached_sz = self._folder_size_cache.get(p_str)
-                    if cached_sz is not None:
-                        raw_size = cached_sz
-                        size_str = self._format_size(cached_sz)
-            except OSError:
-                pass
+        raw_favs = list(self.config_mgr.get("favorites", []) or [])
 
-            icon, file_type = self._determine_icon_and_type(p_obj, is_dir)
-            existing_thumb = self.thumb_mgr.get_existing_thumbnail(p_str) if not is_dir else ""
-            folder_previews = self.thumb_mgr.get_cached_folder_preview(p_str) if is_dir else []
+        def _fav_worker():
+            entries = []
+            for item in raw_favs:
+                if not isinstance(item, dict):
+                    continue
+                p_str = item.get("path", "")
+                if not p_str or not os.path.exists(p_str):
+                    continue
+                p_obj = Path(p_str)
+                is_dir = p_obj.is_dir()
+                raw_size = 0
+                raw_mod = 0
+                raw_created = 0
+                size_str = "-"
+                mod_str = "-"
+                created_str = "-"
+                try:
+                    st = p_obj.stat()
+                    raw_mod = st.st_mtime
+                    mod_str = datetime.fromtimestamp(raw_mod).strftime("%Y-%m-%d %H:%M")
+                    raw_created = getattr(st, "st_birthtime", st.st_ctime)
+                    created_str = datetime.fromtimestamp(raw_created).strftime("%Y-%m-%d %H:%M")
+                    if not is_dir:
+                        raw_size = max(0, int(st.st_size))
+                        size_str = self._format_size(raw_size)
+                    else:
+                        cached_sz = self._folder_size_cache.get(p_str)
+                        if cached_sz is not None:
+                            raw_size = cached_sz
+                            size_str = self._format_size(cached_sz)
+                except OSError:
+                    pass
 
-            entries.append({
-                "name": item.get("name", p_obj.name or p_str),
-                "path": p_str,
-                "is_dir": is_dir,
-                "size": size_str,
-                "modified": mod_str,
-                "created": created_str,
-                "icon": icon,
-                "type": file_type,
-                "raw_size": raw_size,
-                "raw_mod": raw_mod,
-                "raw_created": raw_created,
-                "thumb": existing_thumb,
-                "folder_previews": folder_previews,
-                "episode_num": "",
-                "progress": 0.0,
-                "is_watched": False,
-                "is_new": False,
-                "is_movie_item": False,
-                "is_hdr": False
-            })
+                icon, file_type = self._determine_icon_and_type(p_obj, is_dir)
+                existing_thumb = self.thumb_mgr.get_existing_thumbnail(p_str) if not is_dir else ""
+                folder_previews = self.thumb_mgr.get_cached_folder_preview(p_str) if is_dir else []
 
-        # Keep exact user drag-to-order sequence in favorites:// with in-place diffing
+                entries.append({
+                    "name": item.get("name", p_obj.name or p_str),
+                    "path": p_str,
+                    "is_dir": is_dir,
+                    "size": size_str,
+                    "modified": mod_str,
+                    "created": created_str,
+                    "icon": icon,
+                    "type": file_type,
+                    "raw_size": raw_size,
+                    "raw_mod": raw_mod,
+                    "raw_created": raw_created,
+                    "thumb": existing_thumb,
+                    "folder_previews": folder_previews,
+                    "episode_num": "",
+                    "progress": 0.0,
+                    "is_watched": False,
+                    "is_new": False,
+                    "is_movie_item": False,
+                    "is_hdr": False
+                })
+            self.signals.favoritesEntriesReady.emit(entries)
+
+        self._run_bg_task(_fav_worker)
+
+    def _on_favorites_entries_ready(self, entries: list):
+        if str(self._current_path) != "favorites://":
+            return
         self.file_model.set_entries(entries, context_key="favorites://")
         surviving = [p for p in self._selected_paths if self.file_model.get_row_for_path(p) >= 0]
         if surviving != self._selected_paths:
@@ -6393,7 +6765,7 @@ class FileManagerBackend(QObject):
                 fps = ent.get("folder_previews")
                 if not fps:
                     self.thumb_mgr.request_folder_preview(p, self._show_hidden, is_high_priority=True)
-            else:
+            elif self.thumb_mgr.is_supported_thumb_ext(p):
                 th = ent.get("thumb", "")
                 if not th:
                     self.thumb_mgr.request_thumbnail(p, is_high_priority=True)
@@ -6413,7 +6785,7 @@ class FileManagerBackend(QObject):
                 fps = ent.get("folder_previews")
                 if not fps:
                     self.thumb_mgr.request_folder_preview(p, self._show_hidden, is_high_priority=False)
-            else:
+            elif self.thumb_mgr.is_supported_thumb_ext(p):
                 th = ent.get("thumb", "")
                 if not th:
                     self.thumb_mgr.request_thumbnail(p, is_high_priority=False)
@@ -7037,6 +7409,8 @@ class FileManagerBackend(QObject):
                     self.openWithApp(str(path), custom_cmd)
                 elif path.suffix.lower() in VIDEO_EXTS and shutil.which("mpv"):
                     self._launch_in_mpv_with_tracking(str(path), hdr_mode=None)
+                elif self.isArchiveFile(str(path)):
+                    self.inspectArchiveContents(str(path), "")
                 elif self.isExecutableFile(str(path)):
                     self.runExecutable(str(path), in_terminal=False)
                 else:
@@ -7762,9 +8136,29 @@ class FileManagerBackend(QObject):
                 return name[:-len(compound)] or "Archive"
         return Path(file_path_str).stem or "Archive"
 
+    @Slot(result=dict)
+    def getArchiveCapabilities(self) -> dict:
+        return {
+            "has_7z": bool(shutil.which("7z")),
+            "has_zip": bool(shutil.which("zip")),
+            "has_unrar": bool(shutil.which("unrar"))
+        }
+
     @Slot(str, str)
     @Slot(str, str, str)
     def compressItem(self, file_path_str: str, archive_format: str, custom_archive_name: str = ""):
+        self.compressItemAdvanced(file_path_str, archive_format, custom_archive_name, 5, "", False)
+
+    @Slot(str, str, str, int, str, bool)
+    def compressItemAdvanced(
+        self,
+        file_path_str: str,
+        archive_format: str,
+        custom_archive_name: str = "",
+        compression_level: int = 5,
+        password: str = "",
+        encrypt_names: bool = False
+    ):
         if self._is_compressing:
             self.toastMessage.emit("⏳ Another archive task is already running...")
             return
@@ -7806,12 +8200,21 @@ class FileManagerBackend(QObject):
         self._compression_status = f"Preparing {len(valid_targets)} item(s)..."
         self.compressionProgressChanged.emit()
 
-        task = ArchiveTask(valid_targets, dest_archive, archive_format, self.signals)
+        task = ArchiveTask(
+            valid_targets, dest_archive, archive_format, self.signals,
+            compression_level=compression_level,
+            password=password,
+            encrypt_names=encrypt_names
+        )
         QThreadPool.globalInstance().start(task)
 
     @Slot(str, str)
     @Slot(str, str, str)
     def extractArchive(self, archive_path_str: str, mode: str = "here", custom_dest_dir: str = ""):
+        self.extractArchiveWithPassword(archive_path_str, mode, custom_dest_dir, "")
+
+    @Slot(str, str, str, str)
+    def extractArchiveWithPassword(self, archive_path_str: str, mode: str = "here", custom_dest_dir: str = "", password: str = ""):
         if self._is_compressing:
             self.toastMessage.emit("⏳ Another archive task is already running...")
             return
@@ -7824,11 +8227,11 @@ class FileManagerBackend(QObject):
             return
 
         arc_p = Path(os.path.abspath(archive_path_str))
-        if mode == "subfolder":
+        if custom_dest_dir:
+            dest_dir = Path(os.path.abspath(custom_dest_dir))
+        elif mode == "subfolder":
             sub_name = self.getArchiveBaseName(str(arc_p))
             dest_dir = self._get_unique_path(arc_p.parent, sub_name, "")
-        elif custom_dest_dir:
-            dest_dir = Path(os.path.abspath(custom_dest_dir))
         else:
             dest_dir = arc_p.parent
 
@@ -7837,8 +8240,132 @@ class FileManagerBackend(QObject):
         self._compression_status = f"Extracting {arc_p.name}..."
         self.compressionProgressChanged.emit()
 
-        task = ExtractTask(arc_p, dest_dir, self.signals)
+        task = ExtractTask(arc_p, dest_dir, self.signals, mode=mode, password=password)
         QThreadPool.globalInstance().start(task)
+
+    @Slot(str)
+    @Slot(str, str)
+    def inspectArchiveContents(self, archive_path_str: str, password: str = ""):
+        if not archive_path_str or not os.path.isfile(archive_path_str):
+            return
+        abs_arc = os.path.abspath(archive_path_str)
+
+        def _peek_worker():
+            import zipfile
+            import tarfile
+            entries = []
+            total_uncompressed = 0
+            total_compressed = 0
+            is_encrypted = False
+            needs_password = False
+            err_msg = ""
+            name_low = abs_arc.lower()
+
+            try:
+                if zipfile.is_zipfile(abs_arc):
+                    try:
+                        zf_ctx = zipfile.ZipFile(abs_arc, "r", metadata_encoding="cp1256")
+                    except TypeError:
+                        zf_ctx = zipfile.ZipFile(abs_arc, "r")
+                    with zf_ctx as zf:
+                        for m in zf.infolist():
+                            is_d = m.is_dir() or m.filename.endswith("/")
+                            enc = bool(m.flag_bits & 0x1)
+                            if enc:
+                                is_encrypted = True
+                            sz = max(0, int(m.file_size))
+                            csz = max(0, int(m.compress_size))
+                            total_uncompressed += sz
+                            total_compressed += csz
+                            clean_n = m.filename.rstrip("/")
+                            if not clean_n:
+                                continue
+                            entries.append({
+                                "name": os.path.basename(clean_n),
+                                "rel_path": clean_n,
+                                "is_dir": is_d,
+                                "size": "Folder" if is_d else self._format_size(sz),
+                                "compressed_size": "-" if is_d else self._format_size(csz),
+                                "raw_size": sz,
+                                "encrypted": enc
+                            })
+                elif tarfile.is_tarfile(abs_arc) or any(name_low.endswith(x) for x in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz")):
+                    with tarfile.open(abs_arc, "r:*") as tf:
+                        for m in tf.getmembers():
+                            is_d = m.isdir()
+                            sz = max(0, int(m.size))
+                            total_uncompressed += sz
+                            clean_n = m.name.rstrip("/")
+                            if not clean_n:
+                                continue
+                            entries.append({
+                                "name": os.path.basename(clean_n),
+                                "rel_path": clean_n,
+                                "is_dir": is_d,
+                                "size": "Folder" if is_d else self._format_size(sz),
+                                "compressed_size": "-",
+                                "raw_size": sz,
+                                "encrypted": False
+                            })
+                elif shutil.which("7z"):
+                    cmd = ["7z", "l", "-slt", f"-p{password}", abs_arc]
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=12)
+                    combined_out = (res.stdout or "") + "\n" + (res.stderr or "")
+                    if res.returncode != 0 and any(k in combined_out.lower() for k in ("wrong password", "encrypted", "enter password")):
+                        needs_password = True
+                        is_encrypted = True
+                    elif res.returncode != 0:
+                        err_msg = res.stderr.strip() or "Failed to read archive"
+                    else:
+                        blocks = (res.stdout or "").split("\n\n")
+                        for blk in blocks:
+                            kv = {}
+                            for ln in blk.splitlines():
+                                if " = " in ln:
+                                    k, v = ln.split(" = ", 1)
+                                    kv[k.strip()] = v.strip()
+                            rel_p = kv.get("Path", "")
+                            if not rel_p or os.path.abspath(rel_p) == abs_arc or "Size" not in kv:
+                                continue
+                            attrs = kv.get("Attributes", "")
+                            folder_flag = kv.get("Folder", "")
+                            is_d = (folder_flag == "+") or ("D" in attrs)
+                            enc = (kv.get("Encrypted", "") == "+")
+                            if enc:
+                                is_encrypted = True
+                            sz = int(kv.get("Size", "0") or 0) if kv.get("Size", "").isdigit() else 0
+                            csz = int(kv.get("Packed Size", "0") or 0) if kv.get("Packed Size", "").isdigit() else 0
+                            total_uncompressed += sz
+                            total_compressed += csz
+                            clean_n = rel_p.rstrip("/")
+                            entries.append({
+                                "name": os.path.basename(clean_n),
+                                "rel_path": clean_n,
+                                "is_dir": is_d,
+                                "size": "Folder" if is_d else self._format_size(sz),
+                                "compressed_size": "-" if is_d else self._format_size(csz),
+                                "raw_size": sz,
+                                "encrypted": enc
+                            })
+                else:
+                    err_msg = "Install '7zip' (7z) to inspect .7z and .rar archives."
+            except Exception as e:
+                err_msg = str(e)
+
+            entries.sort(key=lambda x: (0 if x["is_dir"] else 1, x["rel_path"].lower()))
+            self.signals.archiveContentsReady.emit(abs_arc, {
+                "archive_path": abs_arc,
+                "archive_name": os.path.basename(abs_arc),
+                "entries": entries,
+                "item_count": len(entries),
+                "total_size": self._format_size(total_uncompressed),
+                "packed_size": self._format_size(total_compressed) if total_compressed > 0 else "-",
+                "is_encrypted": is_encrypted,
+                "needs_password": needs_password,
+                "error": err_msg
+            })
+
+        self._run_bg_task(_peek_worker)
 
     @Slot(str)
     def moveToNewFolder(self, file_path_str: str):
@@ -8110,6 +8637,9 @@ class FileManagerBackend(QObject):
                     if suffix in IMAGE_EXTS:
                         is_image = True
                         thumb = self.thumb_mgr.get_existing_thumbnail(path)
+                        if path not in self._media_info_cache:
+                            img_task = ImageInfoTask(path, self.signals)
+                            self.thread_pool.start(img_task)
                     elif suffix in VIDEO_EXTS:
                         is_video = True
                         thumb = self.thumb_mgr.get_existing_thumbnail(path)
@@ -8183,8 +8713,8 @@ class FileManagerBackend(QObject):
 
         self._selection_calc_token = ""
         jf_cached = self.jf_bridge.get_cached_item(path)
-        cached_mi = self._media_info_cache.get(path, {}) if is_video else {}
-        placeholder = "…" if (is_video and not cached_mi) else ""
+        cached_mi = self._media_info_cache.get(path, {}) if (is_video or is_image) else {}
+        placeholder = "…" if ((is_video or is_image) and not cached_mi) else ""
 
         self._selected_item = {
             "path": path,
@@ -8208,6 +8738,7 @@ class FileManagerBackend(QObject):
             "codec": cached_mi.get("codec", placeholder),
             "bit_depth": cached_mi.get("bit_depth", placeholder),
             "color_profile": cached_mi.get("color_profile", placeholder),
+            "compression": cached_mi.get("compression", placeholder),
             "bitrate": cached_mi.get("bitrate", placeholder),
             "fps": cached_mi.get("fps", placeholder),
             "audio_codec": cached_mi.get("audio_codec", placeholder),
@@ -8556,11 +9087,23 @@ class FileManagerBackend(QObject):
 
         try:
             cur_dir = Path(self._current_path)
+            clean_name = str(item_name or "").strip()
+            if clean_name and ("/" in clean_name or "\\" in clean_name or clean_name in (".", "..") or "\0" in clean_name):
+                self.toastMessage.emit("⚠️ Invalid name: slashes and '..' are not allowed")
+                return
+
             if item_type == "folder":
-                target = self._get_unique_path(cur_dir, "New Folder")
+                if clean_name:
+                    target = cur_dir / clean_name
+                    if target.exists():
+                        target = self._get_unique_path(cur_dir, clean_name)
+                else:
+                    target = self._get_unique_path(cur_dir, "New Folder")
                 target.mkdir(parents=True, exist_ok=True)
             elif item_type == "link":
-                target = self._get_unique_path(cur_dir, "New Link")
+                target = (cur_dir / clean_name) if clean_name else self._get_unique_path(cur_dir, "New Link")
+                if target.exists():
+                    target = self._get_unique_path(cur_dir, target.name)
                 os.symlink(str(cur_dir), str(target))
             else:
                 default_contents = {
@@ -8571,12 +9114,20 @@ class FileManagerBackend(QObject):
                     "empty": ("new_file", "", ""),
                 }
                 base, ext, content = default_contents.get(item_type, ("file", "", ""))
-                target = self._get_unique_path(cur_dir, base, ext)
+                if clean_name:
+                    p_custom = Path(clean_name)
+                    target = cur_dir / clean_name
+                    if target.exists():
+                        target = self._get_unique_path(cur_dir, p_custom.stem, p_custom.suffix)
+                else:
+                    target = self._get_unique_path(cur_dir, base, ext)
                 with open(target, "w", encoding="utf-8") as f:
                     f.write(content)
+
+            self._pending_highlight_paths = [os.path.abspath(str(target))]
             self.refresh()
-        except Exception:
-            pass
+        except Exception as e:
+            self.toastMessage.emit(f"⚠️ Failed to create item: {e}")
 
     @Slot(str)
     def copyToClipboard(self, path_or_text: str):

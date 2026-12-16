@@ -251,6 +251,8 @@ ApplicationWindow {
                     id: bgImgA
                     anchors.fill: parent
                     fillMode: Image.PreserveAspectCrop
+                    sourceSize.width: 960
+                    sourceSize.height: 540
                     asynchronous: true
                     smooth: true
                     opacity: (backdropContainer.frontActive && status === Image.Ready) ? 1.0 : 0.0
@@ -261,6 +263,8 @@ ApplicationWindow {
                     id: bgImgB
                     anchors.fill: parent
                     fillMode: Image.PreserveAspectCrop
+                    sourceSize.width: 960
+                    sourceSize.height: 540
                     asynchronous: true
                     smooth: true
                     opacity: (!backdropContainer.frontActive && status === Image.Ready) ? 1.0 : 0.0
@@ -650,6 +654,7 @@ ApplicationWindow {
                                 spacing: Math.round(18 * mhWindow.s)
                                 clip: false
                                 boundsBehavior: Flickable.StopAtBounds
+                                cacheBuffer: Math.round(420 * mhWindow.s)
                                 model: secRowLayout.cards_model
                                 SmoothScroll { target: cardsHView; orientation: Qt.Horizontal }
 
@@ -752,7 +757,7 @@ ApplicationWindow {
 
                                                 readonly property int artRadius: Math.round(14 * mhWindow.s)
 
-                                                // GPU-Accelerated Drop Shadow behind the Artwork Box
+                                                // Lightweight Hover Glow (Only allocates GPU shadow when hovered, saving huge RAM/VRAM)
                                                 Rectangle {
                                                     id: shadowSourceRect
                                                     anchors.fill: parent
@@ -764,12 +769,11 @@ ApplicationWindow {
                                                 MultiEffect {
                                                     anchors.fill: shadowSourceRect
                                                     source: shadowSourceRect
-                                                    shadowEnabled: true
-                                                    shadowColor: cardItemContainer.isHovered
-                                                                 ? Qt.rgba(Theme.mhAccent.r, Theme.mhAccent.g, Theme.mhAccent.b, 0.42)
-                                                                 : "#aa000000"
-                                                    shadowBlur: cardItemContainer.isHovered ? 0.85 : 0.45
-                                                    shadowVerticalOffset: cardItemContainer.isHovered ? Math.round(7 * mhWindow.s) : Math.round(3 * mhWindow.s)
+                                                    visible: cardItemContainer.isHovered
+                                                    shadowEnabled: cardItemContainer.isHovered
+                                                    shadowColor: Qt.rgba(Theme.mhAccent.r, Theme.mhAccent.g, Theme.mhAccent.b, 0.42)
+                                                    shadowBlur: 0.85
+                                                    shadowVerticalOffset: Math.round(7 * mhWindow.s)
                                                     shadowHorizontalOffset: 0
                                                 }
 
@@ -804,10 +808,13 @@ ApplicationWindow {
                                                         Image {
                                                             id: cardArt
                                                             anchors.fill: parent
-                                                            visible: model.art_source !== ""
-                                                            source: model.art_source
+                                                            visible: hubFlick.visible && model.art_source !== ""
+                                                            source: visible ? model.art_source : ""
                                                             fillMode: Image.PreserveAspectCrop
+                                                            sourceSize.width: Math.round(cardItemContainer.cardW * 1.5)
+                                                            sourceSize.height: Math.round(cardItemContainer.cardH * 1.5)
                                                             asynchronous: true
+                                                            cache: false
                                                             smooth: true
                                                             mipmap: true
                                                         }
@@ -1823,6 +1830,7 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     Layout.margins: Math.round(16 * mhWindow.s)
                     clip: true
+                    cacheBuffer: Math.round(320 * mhWindow.s)
                     cellWidth: Math.round(176 * mhWindow.s)
                     cellHeight: Math.round(268 * mhWindow.s)
                     model: visible && backend ? backend.files : null
@@ -1861,10 +1869,13 @@ ApplicationWindow {
 
                                     Image {
                                         anchors.fill: parent
-                                        visible: parent.artUrl !== ""
-                                        source: parent.artUrl
+                                        visible: moviesCatalogGrid.visible && parent.artUrl !== ""
+                                        source: visible ? parent.artUrl : ""
                                         fillMode: Image.PreserveAspectCrop
+                                        sourceSize.width: Math.round(180 * mhWindow.s)
+                                        sourceSize.height: Math.round(260 * mhWindow.s)
                                         asynchronous: true
+                                        cache: false
                                         smooth: true
                                         mipmap: true
                                     }
@@ -1977,6 +1988,7 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     Layout.margins: Math.round(14 * mhWindow.s)
                     clip: true
+                    cacheBuffer: Math.round(320 * mhWindow.s)
                     interactive: false
                     highlightFollowsCurrentItem: false
                     spacing: Math.round(8 * mhWindow.s)
@@ -2014,7 +2026,7 @@ ApplicationWindow {
                             anchors.rightMargin: Math.round(12 * mhWindow.s)
                             spacing: Math.round(12 * mhWindow.s)
 
-                            // Episode Thumbnail with Exact Mask & Dimming
+                            // Episode Thumbnail with Lazy Rounded Mask (Active only when episodesList is visible)
                             Rectangle {
                                 id: epThumbContainer
                                 Layout.preferredWidth: Math.round(114 * mhWindow.s)
@@ -2027,13 +2039,13 @@ ApplicationWindow {
                                     anchors.fill: parent
                                     radius: epThumbContainer.radius
                                     visible: false
-                                    layer.enabled: true
+                                    layer.enabled: episodesList.visible
                                     layer.smooth: true
                                 }
 
                                 Item {
                                     anchors.fill: parent
-                                    layer.enabled: true
+                                    layer.enabled: episodesList.visible
                                     layer.smooth: true
                                     layer.effect: MultiEffect {
                                         maskEnabled: true
@@ -2043,10 +2055,13 @@ ApplicationWindow {
                                     Image {
                                         id: epImg
                                         anchors.fill: parent
-                                        visible: model.thumb !== undefined && model.thumb !== ""
+                                        visible: episodesList.visible && model.thumb !== undefined && model.thumb !== ""
                                         source: visible ? ("file://" + model.thumb) : ""
                                         fillMode: Image.PreserveAspectCrop
+                                        sourceSize.width: Math.round(114 * mhWindow.s * 1.5)
+                                        sourceSize.height: Math.round(64 * mhWindow.s * 1.5)
                                         asynchronous: true
+                                        cache: false
                                         smooth: true
                                         mipmap: true
                                     }

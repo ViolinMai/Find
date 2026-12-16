@@ -2579,6 +2579,7 @@ class FileManagerBackend(QObject):
     mpvAutoFullscreenChanged = Signal()
     recentFoldersChanged = Signal()
     isLoadingRecentChanged = Signal()
+    isLoadingDirectoryChanged = Signal()
     daemonStateChanged = Signal()
     mediaLibraryStateChanged = Signal()
     showSubtitlesChanged = Signal()
@@ -2719,6 +2720,7 @@ class FileManagerBackend(QObject):
         self._all_loaded_entries = []
         self._all_loaded_context = ""
         self._is_loading_recent = False
+        self._is_loading_directory = False
         self._show_subtitles_in_media = False
         self._active_hdr_pids = set()
         self._selected_item = {}
@@ -2817,6 +2819,11 @@ class FileManagerBackend(QObject):
         self._progress_reload_debounce.setSingleShot(True)
         self._progress_reload_debounce.setInterval(450)
         self._progress_reload_debounce.timeout.connect(self._apply_debounced_progress_reload)
+
+        self._session_save_debounce = QTimer(self)
+        self._session_save_debounce.setSingleShot(True)
+        self._session_save_debounce.setInterval(800)
+        self._session_save_debounce.timeout.connect(self._flush_session_state)
 
         self.watcher = QFileSystemWatcher(self)
         self.watcher.directoryChanged.connect(self._on_dir_changed_externally)
@@ -3824,6 +3831,10 @@ class FileManagerBackend(QObject):
     @Property(bool, notify=isLoadingRecentChanged)
     def isLoadingRecent(self) -> bool:
         return self._is_loading_recent
+
+    @Property(bool, notify=isLoadingDirectoryChanged)
+    def isLoadingDirectory(self) -> bool:
+        return self._is_loading_directory
 
     @Slot(result=list)
     def getRecentWatchedFolders(self) -> list:
@@ -5156,16 +5167,17 @@ class FileManagerBackend(QObject):
     def _save_session_state(self):
         if getattr(self, "_launched_as_picker", False) or getattr(self, "_launched_as_mediahub", False):
             return
-        serialized_tabs = []
-        for t in self._tabs:
-            serialized_tabs.append({
-                "path": t.get("path", str(Path.home())),
-                "title": t.get("title", "Home")
-            })
-        self.config_mgr.set("last_session", {
-            "tabs": serialized_tabs,
-            "active_index": self._active_tab_index
-        })
+        self._session_save_debounce.start()
+
+    def _flush_session_state(self):
+        if getattr(self, "_launched_as_picker", False) or getattr(self, "_launched_as_mediahub", False):
+            return
+        serialized_tabs = [
+            {"path": t.get("path", str(Path.home())), "title": t.get("title", "Home")}
+            for t in self._tabs
+        ]
+        snapshot = {"tabs": serialized_tabs, "active_index": self._active_tab_index}
+        self._run_bg_task(lambda: self.config_mgr.set("last_session", snapshot))
 
     def _sync_current_tab_state(self):
         if 0 <= self._active_tab_index < len(self._tabs):
@@ -6205,6 +6217,8 @@ class FileManagerBackend(QObject):
         target_resolved = str(target_path)
         self.config_mgr.record_folder_visit(target_resolved)
         if self._current_path != target_resolved:
+            if self._current_path == "mediahub://" or self._launched_as_mediahub:
+                self.file_model.set_entries([], context_key=target_resolved, force_reset=True)
             self._current_path = target_resolved
             self.currentPathChanged.emit()
             self.breadcrumbsChanged.emit()
@@ -6217,6 +6231,10 @@ class FileManagerBackend(QObject):
         in_lib, is_movie = self._check_path_in_media_library(target_resolved)
         self.mediaLibraryStateChanged.emit()
         self._apply_saved_view_for_path(target_resolved)
+
+        if not self._is_loading_directory:
+            self._is_loading_directory = True
+            self.isLoadingDirectoryChanged.emit()
 
         task = DirectoryLoaderTask(
             target_resolved,
@@ -6354,6 +6372,9 @@ class FileManagerBackend(QObject):
         return (video_count / relevant_total) >= 0.90
 
     def _on_directory_loaded(self, path_loaded, entries):
+        if self._is_loading_directory:
+            self._is_loading_directory = False
+            self.isLoadingDirectoryChanged.emit()
         if str(self._current_path) in ("recent://", "trash://", "favorites://", "mediahub://") or path_loaded != str(self._current_path):
             return
 

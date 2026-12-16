@@ -465,11 +465,6 @@ class ThumbnailManager(QObject):
             for ext in (".png", ".jpg"):
                 thumb_path = self.cache_dir / f"{hash_base}{ext}"
                 if thumb_path.exists() and thumb_path.stat().st_size > 0:
-                    try:
-                        if (time.time() - thumb_path.stat().st_mtime) > 3600:
-                            os.utime(thumb_path, None)
-                    except OSError:
-                        pass
                     return str(thumb_path)
         except Exception:
             pass

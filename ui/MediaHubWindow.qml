@@ -1838,6 +1838,15 @@ ApplicationWindow {
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                     SmoothScroll { target: moviesCatalogGrid; orientation: Qt.Vertical }
 
+                    Text {
+                        anchors.centerIn: parent
+                        visible: moviesCatalogGrid.count === 0 && backend && backend.isLoadingDirectory
+                        text: "⏳  Loading..."
+                        color: Theme.textSecondary
+                        font.pixelSize: mhWindow.fontLarge
+                        font.bold: true
+                    }
+
                     delegate: Item {
                         width: moviesCatalogGrid.cellWidth
                         height: moviesCatalogGrid.cellHeight
@@ -1996,6 +2005,15 @@ ApplicationWindow {
 
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                     SmoothScroll { target: episodesList; orientation: Qt.Vertical }
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: episodesList.count === 0 && backend && backend.isLoadingDirectory
+                        text: "⏳  Loading..."
+                        color: Theme.textSecondary
+                        font.pixelSize: mhWindow.fontLarge
+                        font.bold: true
+                    }
 
                     delegate: Rectangle {
                         id: epRowBox

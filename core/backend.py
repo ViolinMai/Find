@@ -4938,7 +4938,8 @@ class FileManagerBackend(QObject):
                 "mpv",
                 f"--include={conf_file}",
                 f"--input-ipc-server={sock_path}",
-                "--no-resume-playback"
+                "--no-resume-playback",
+                "--script-opts-append=iosd-from_find=yes"
             ]
             if self._mpv_auto_fullscreen:
                 cmd.append("--fs")

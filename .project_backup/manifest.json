@@ -1,8 +1,6 @@
 {
   "modified": [
-    "core/thumbnails.py",
-    "core/backend.py",
-    "ui/MediaHubWindow.qml"
+    "core/backend.py"
   ],
   "created": []
 }

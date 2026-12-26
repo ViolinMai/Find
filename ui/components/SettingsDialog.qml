@@ -144,6 +144,9 @@ Dialog {
                 root.extOpenRulesList = backend.getExtensionRulesAndIcons()
             }
         }
+        function onJellyfinSyncLogChanged() {
+            if (typeof jfLogCard !== "undefined" && jfLogCard) jfLogCard.reloadLog()
+        }
     }
 
     // Reusable UI Building Blocks for Modern Settings
@@ -1539,6 +1542,211 @@ Dialog {
                                     if (backend) {
                                         backend.testJellyfinConnection(jfUrlInput.text, jfTokenInput.text)
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        sectionTitle: "🧹 Cache & Poster Synchronization"
+                        sectionSubtitle: "Clear stale Jellyfin posters, episode thumbnails, and local media cache directly from Media Hub settings."
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 8
+
+                            Text {
+                                text: "Cached Data: " + (backend ? backend.currentCacheSize : "0 B")
+                                color: Theme.textPrimary
+                                font.bold: true
+                                font.pixelSize: Theme.fontSizeNormal
+                                Layout.fillWidth: true
+                            }
+
+                            ActionBtn {
+                                text: "🔄 Force Sync Posters"
+                                isPrimary: true
+                                onClicked: if (backend) backend.syncJellyfinAndRefresh()
+                            }
+
+                            ActionBtn {
+                                text: "🧹 Clear Cache (" + (backend ? backend.currentCacheSize : "0 B") + ")"
+                                isDanger: true
+                                onClicked: if (backend) backend.clearCache()
+                            }
+                        }
+                    }
+
+                    SectionCard {
+                        id: jfLogCard
+                        sectionTitle: "📋 Jellyfin Sync Diagnostic Log (Last 10 MB)"
+                        sectionSubtitle: "Tracks failed requests, unmatched episodes (poster vs episode title mismatches), and repeated spam loops for easy debugging."
+
+                        property string logFilter: "all"
+                        property string logText: ""
+                        property var logStats: ({
+                            "size_text": "0 B",
+                            "max_text": "10.00 MB",
+                            "error_count": 0,
+                            "unmatched_count": 0,
+                            "spam_count": 0,
+                            "total_lines": 0
+                        })
+
+                        function reloadLog() {
+                            if (!backend) return
+                            jfLogCard.logStats = backend.getJellyfinSyncLogStats()
+                            jfLogCard.logText = backend.getJellyfinSyncLog(jfLogCard.logFilter, 400)
+                        }
+
+                        Component.onCompleted: jfLogCard.reloadLog()
+                        Connections {
+                            target: root
+                            function onVisibleChanged() {
+                                if (root.visible) jfLogCard.reloadLog()
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Rectangle {
+                                implicitWidth: szLbl.implicitWidth + 14
+                                implicitHeight: 22
+                                radius: 11
+                                color: Theme.bgSurface
+                                border.color: Theme.borderDim
+                                border.width: 1
+                                Text {
+                                    id: szLbl
+                                    anchors.centerIn: parent
+                                    text: (jfLogCard.logStats.size_text || "0 B") + " / " + (jfLogCard.logStats.max_text || "10.00 MB")
+                                    color: Theme.textSecondary
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
+                            }
+                            Rectangle {
+                                implicitWidth: errLbl.implicitWidth + 14
+                                implicitHeight: 22
+                                radius: 11
+                                color: Qt.rgba(0.95, 0.30, 0.30, 0.14)
+                                border.color: Qt.rgba(0.95, 0.30, 0.30, 0.40)
+                                border.width: 1
+                                Text {
+                                    id: errLbl
+                                    anchors.centerIn: parent
+                                    text: "Errors: " + (jfLogCard.logStats.error_count || 0)
+                                    color: "#f87171"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.bold: true
+                                }
+                            }
+                            Rectangle {
+                                implicitWidth: unmLbl.implicitWidth + 14
+                                implicitHeight: 22
+                                radius: 11
+                                color: Qt.rgba(0.96, 0.62, 0.04, 0.14)
+                                border.color: Qt.rgba(0.96, 0.62, 0.04, 0.40)
+                                border.width: 1
+                                Text {
+                                    id: unmLbl
+                                    anchors.centerIn: parent
+                                    text: "Unmatched: " + (jfLogCard.logStats.unmatched_count || 0)
+                                    color: "#fbbf24"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.bold: true
+                                }
+                            }
+                            Rectangle {
+                                implicitWidth: spmLbl.implicitWidth + 14
+                                implicitHeight: 22
+                                radius: 11
+                                color: Qt.rgba(0.66, 0.33, 0.97, 0.14)
+                                border.color: Qt.rgba(0.66, 0.33, 0.97, 0.40)
+                                border.width: 1
+                                Text {
+                                    id: spmLbl
+                                    anchors.centerIn: parent
+                                    text: "Spam: " + (jfLogCard.logStats.spam_count || 0)
+                                    color: "#c084fc"
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    font.bold: true
+                                }
+                            }
+                            Item { Layout.fillWidth: true }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Repeater {
+                                model: [
+                                    { key: "all", label: "All" },
+                                    { key: "errors", label: "Errors" },
+                                    { key: "unmatched", label: "Unmatched" },
+                                    { key: "spam", label: "Spam" }
+                                ]
+                                delegate: ActionBtn {
+                                    text: modelData.label
+                                    isPrimary: jfLogCard.logFilter === modelData.key
+                                    onClicked: {
+                                        jfLogCard.logFilter = modelData.key
+                                        jfLogCard.reloadLog()
+                                    }
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            ActionBtn {
+                                text: "🔄 Refresh"
+                                onClicked: jfLogCard.reloadLog()
+                            }
+                            ActionBtn {
+                                text: "📋 Copy Log"
+                                isPrimary: true
+                                onClicked: if (backend) backend.copyJellyfinSyncLog(jfLogCard.logFilter)
+                            }
+                            ActionBtn {
+                                text: "🗑 Clear"
+                                isDanger: true
+                                onClicked: if (backend) backend.clearJellyfinSyncLog()
+                            }
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            height: Math.round(240 * Theme.scaleFactor)
+                            radius: Theme.radiusMedium
+                            color: "#0b0e14"
+                            border.color: Theme.borderDim
+                            border.width: 1
+                            clip: true
+
+                            Flickable {
+                                id: jfLogFlick
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                contentWidth: width
+                                contentHeight: jfLogEdit.implicitHeight
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                TextEdit {
+                                    id: jfLogEdit
+                                    width: jfLogFlick.width - 10
+                                    readOnly: true
+                                    selectByMouse: true
+                                    wrapMode: TextEdit.Wrap
+                                    font.family: "monospace"
+                                    font.pixelSize: Math.max(10, Math.round(11 * Theme.scaleFactor))
+                                    color: jfLogCard.logText.length > 0 ? "#cbd5e1" : "#64748b"
+                                    text: jfLogCard.logText.length > 0
+                                        ? jfLogCard.logText
+                                        : "No Jellyfin diagnostic entries match filter '" + jfLogCard.logFilter + "'. Open a series folder or click Force Sync Posters to record activity."
                                 }
                             }
                         }

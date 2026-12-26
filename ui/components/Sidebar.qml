@@ -27,36 +27,53 @@ Rectangle {
     StyledMenu {
         id: sidebarItemMenu
         property string targetPath: ""
+        property bool isMounted: true
+        property string devicePath: ""
 
         StyledMenuItem {
+            visible: !sidebarItemMenu.isMounted
+            iconGlyph: "💽"
+            text: "Mount & Open Drive"
+            font.bold: true
+            onTriggered: if (backend) backend.mountDrive(sidebarItemMenu.targetPath, true)
+        }
+        StyledMenuItem {
+            visible: !sidebarItemMenu.isMounted
+            iconGlyph: "🔌"
+            text: "Mount Only"
+            onTriggered: if (backend) backend.mountDrive(sidebarItemMenu.targetPath, false)
+        }
+        StyledMenuItem {
+            visible: sidebarItemMenu.isMounted
             iconGlyph: "📂"
             text: "Open"
             font.bold: true
             onTriggered: if (backend) backend.openEntry(sidebarItemMenu.targetPath)
         }
         StyledMenuItem {
+            visible: sidebarItemMenu.isMounted
             iconGlyph: "➕"
             text: "Open in New Tab"
             onTriggered: if (backend) backend.addTab(sidebarItemMenu.targetPath)
         }
         StyledMenuItem {
-            visible: sidebarItemMenu.targetPath !== "recent://" && sidebarItemMenu.targetPath !== "trash://" && sidebarItemMenu.targetPath !== "favorites://" && sidebarItemMenu.targetPath !== "mediahub://"
+            visible: sidebarItemMenu.isMounted && sidebarItemMenu.targetPath !== "recent://" && sidebarItemMenu.targetPath !== "trash://" && sidebarItemMenu.targetPath !== "favorites://" && sidebarItemMenu.targetPath !== "mediahub://"
             iconGlyph: "📊"
             text: "Storage Analyzer (Largest Items)"
             font.bold: true
             onTriggered: if (backend) backend.openStorageAnalyzer(sidebarItemMenu.targetPath)
         }
         StyledMenuItem {
-            visible: sidebarItemMenu.targetPath !== "recent://" && sidebarItemMenu.targetPath !== "trash://" && sidebarItemMenu.targetPath !== "favorites://" && sidebarItemMenu.targetPath !== "mediahub://"
+            visible: sidebarItemMenu.isMounted && sidebarItemMenu.targetPath !== "recent://" && sidebarItemMenu.targetPath !== "trash://" && sidebarItemMenu.targetPath !== "favorites://" && sidebarItemMenu.targetPath !== "mediahub://"
             iconGlyph: "💻"
             text: "Open in Terminal"
             onTriggered: if (backend) backend.openInTerminal(sidebarItemMenu.targetPath)
         }
         StyledMenuItem {
-            visible: sidebarItemMenu.targetPath.startsWith("/run/media") || sidebarItemMenu.targetPath.startsWith("/media") || sidebarItemMenu.targetPath.startsWith("/mnt")
+            visible: sidebarItemMenu.isMounted && sidebarItemMenu.targetPath !== "/" && (sidebarItemMenu.targetPath.startsWith("/run/media") || sidebarItemMenu.targetPath.startsWith("/media") || sidebarItemMenu.targetPath.startsWith("/mnt") || sidebarItemMenu.devicePath !== "")
             iconGlyph: "⏏"
             text: "Unmount / Eject Drive"
-            onTriggered: if (backend) backend.unmountDrive(sidebarItemMenu.targetPath)
+            onTriggered: if (backend) backend.unmountDrive(sidebarItemMenu.devicePath !== "" ? sidebarItemMenu.devicePath : sidebarItemMenu.targetPath)
         }
         MenuSeparator {
             visible: sidebarItemMenu.targetPath !== "recent://" && sidebarItemMenu.targetPath !== "trash://" && sidebarItemMenu.targetPath !== "favorites://" && sidebarItemMenu.targetPath !== "mediahub://"
@@ -78,6 +95,8 @@ Rectangle {
         property string itemIcon: "📁"
         property string usageText: ""
         property real usageRatio: -1.0
+        property bool isMounted: true
+        property string devicePath: ""
         property bool isFav: false
         property int idxInSection: -1
         property int sectionTotal: 0
@@ -135,11 +154,31 @@ Rectangle {
                     visible: !root.compactMode
                     Layout.fillWidth: true
                     text: entryRoot.itemName
-                    color: entryRoot.isCurrent ? Theme.textPrimary : Theme.textSecondary
+                    color: entryRoot.isCurrent ? Theme.textPrimary : (entryRoot.isMounted ? Theme.textSecondary : Theme.textTertiary)
+                    opacity: entryRoot.isMounted ? 1.0 : 0.85
                     font.pixelSize: Theme.fontSizeNormal
                     font.bold: entryRoot.isCurrent
                     horizontalAlignment: Text.AlignLeft
                     elide: Text.ElideRight
+                }
+
+                Rectangle {
+                    visible: !root.compactMode && !entryRoot.isMounted
+                    implicitWidth: mntBadgeTxt.implicitWidth + 10
+                    implicitHeight: Math.round(18 * Theme.scaleFactor)
+                    radius: Theme.radiusSmall
+                    color: rowMouse.containsMouse ? Theme.accent : "#22ffffff"
+                    border.color: rowMouse.containsMouse ? Theme.accentHover : Theme.borderDim
+                    border.width: 1
+
+                    Text {
+                        id: mntBadgeTxt
+                        anchors.centerIn: parent
+                        text: rowMouse.containsMouse ? "Mount" : (entryRoot.usageText.replace("Unmounted • ", "") || "Mount")
+                        color: rowMouse.containsMouse ? "#ffffff" : Theme.textSecondary
+                        font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
+                        font.bold: true
+                    }
                 }
 
                 Text {
@@ -178,9 +217,15 @@ Rectangle {
             onClicked: function(mouse) {
                 if (!backend) return
                 if (mouse.button === Qt.MiddleButton) {
-                    backend.addTab(entryRoot.itemPath)
+                    if (entryRoot.isMounted) {
+                        backend.addTab(entryRoot.itemPath)
+                    } else {
+                        backend.mountDrive(entryRoot.itemPath, true)
+                    }
                 } else if (mouse.button === Qt.RightButton) {
                     sidebarItemMenu.targetPath = entryRoot.itemPath
+                    sidebarItemMenu.isMounted = entryRoot.isMounted
+                    sidebarItemMenu.devicePath = entryRoot.devicePath
                     sidebarItemMenu.popup(entryRoot, mouse.x + 2, mouse.y + 2)
                 } else {
                     backend.openEntry(entryRoot.itemPath)
@@ -277,6 +322,8 @@ Rectangle {
                     itemIcon: modelData.icon
                     usageText: modelData.usage_text || ""
                     usageRatio: modelData.usage_ratio !== undefined ? modelData.usage_ratio : -1.0
+                    isMounted: modelData.mounted !== false
+                    devicePath: modelData.device || ""
                 }
             }
         }

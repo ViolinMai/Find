@@ -784,9 +784,10 @@ class MediaHubCardModel(QAbstractListModel):
                 if poster and c.get("poster") != poster:
                     c["poster"] = poster
                     changed_roles.append(self.PosterRole)
-                    new_art = self._compute_art_source(c)
-                    if c.get("_art_source") != new_art:
-                        c["_art_source"] = new_art
+                new_art = self._compute_art_source(c)
+                if c.get("_art_source") != new_art:
+                    c["_art_source"] = new_art
+                    if self.ArtSourceRole not in changed_roles:
                         changed_roles.append(self.ArtSourceRole)
                 if c.get("path") == file_path and not c.get("is_airing_card"):
                     title = str(meta.get("title") or "").strip()

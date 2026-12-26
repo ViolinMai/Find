@@ -71,10 +71,14 @@ class SystemIntegrationBridge(QObject):
         if not valid:
             return
         first = valid[0]
-        parent_dir = first if os.path.isdir(first) else os.path.dirname(first)
+        norm_first = os.path.abspath(first).rstrip(os.sep) or os.sep
+        parent_dir = os.path.dirname(norm_first) or os.sep
         self.backend.windowActivationRequested.emit()
-        self.backend.addTab(parent_dir)
-        self.backend.selectMultiplePaths(valid)
+        if os.path.abspath(str(self.backend.currentPath)) == os.path.abspath(parent_dir):
+            self.backend.selectMultiplePaths(valid)
+        else:
+            self.backend.addTab(parent_dir)
+            self.backend.selectMultiplePaths(valid)
 
     def _on_show_folders(self, uris: list):
         paths = [uri_to_local_path(u) for u in uris if u]

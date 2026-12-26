@@ -254,6 +254,7 @@ ApplicationWindow {
                     sourceSize.width: 960
                     sourceSize.height: 540
                     asynchronous: true
+                    cache: false
                     smooth: true
                     opacity: (backdropContainer.frontActive && status === Image.Ready) ? 1.0 : 0.0
                     Behavior on opacity { NumberAnimation { duration: 550; easing.type: Easing.InOutCubic } }
@@ -266,6 +267,7 @@ ApplicationWindow {
                     sourceSize.width: 960
                     sourceSize.height: 540
                     asynchronous: true
+                    cache: false
                     smooth: true
                     opacity: (!backdropContainer.frontActive && status === Image.Ready) ? 1.0 : 0.0
                     Behavior on opacity { NumberAnimation { duration: 550; easing.type: Easing.InOutCubic } }
@@ -1175,6 +1177,7 @@ ApplicationWindow {
                                 source: parent.posterSrc
                                 fillMode: Image.PreserveAspectCrop
                                 asynchronous: true
+                                cache: false
                                 smooth: true
                                 mipmap: true
                             }
@@ -1184,6 +1187,20 @@ ApplicationWindow {
                                 visible: parent.posterSrc === ""
                                 text: "🎬"
                                 font.pixelSize: Math.round(52 * mhWindow.s)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.RightButton
+                                onClicked: function(mouse) {
+                                    if (!mhWindow.activeMovieWorkPath) return
+                                    mhContext.targetPath = mhWindow.activeMovieWorkPath
+                                    mhContext.targetName = (mhWindow.currentMovieSummary && mhWindow.currentMovieSummary.title) ? mhWindow.currentMovieSummary.title : "Movie"
+                                    mhContext.showPath = ""
+                                    mhContext.isDir = false
+                                    mhContext.isAiringItem = false
+                                    mhContext.popupSafe(movieHeroPosterBox, mouse.x, mouse.y)
+                                }
                             }
                         }
 
@@ -1404,6 +1421,36 @@ ApplicationWindow {
                                         hoverEnabled: true
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: if (backend && mhWindow.activeMovieWorkPath) backend.openInMpvCustom(mhWindow.activeMovieWorkPath, true)
+                                    }
+                                }
+
+                                Rectangle {
+                                    implicitWidth: syncMovRow.implicitWidth + Math.round(24 * mhWindow.s)
+                                    height: Math.round(38 * mhWindow.s)
+                                    radius: height / 2
+                                    color: syncMovieMouse.containsMouse ? Qt.rgba(Theme.mhAccent.r, Theme.mhAccent.g, Theme.mhAccent.b, 0.35) : "#221c1c28"
+                                    border.color: Theme.mhAccent
+                                    border.width: 1
+
+                                    RowLayout {
+                                        id: syncMovRow
+                                        anchors.centerIn: parent
+                                        spacing: 6
+                                        Text { text: "🔄"; font.pixelSize: mhWindow.fontSmall }
+                                        Text {
+                                            text: "Syncplay"
+                                            color: Theme.textPrimary
+                                            font.pixelSize: mhWindow.fontSmall
+                                            font.bold: true
+                                        }
+                                    }
+
+                                    MouseArea {
+                                        id: syncMovieMouse
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: if (backend && mhWindow.activeMovieWorkPath) backend.launchInSyncplay(mhWindow.activeMovieWorkPath, -1)
                                     }
                                 }
 
@@ -1641,6 +1688,40 @@ ApplicationWindow {
                         }
                     }
 
+                    component SyncplayPill: Rectangle {
+                        implicitHeight: Math.round(36 * mhWindow.s)
+                        implicitWidth: syncShowInner.implicitWidth + Math.round(22 * mhWindow.s)
+                        radius: Math.round(height / 2)
+                        color: syncShowMouse.containsMouse ? Qt.rgba(Theme.mhAccent.r, Theme.mhAccent.g, Theme.mhAccent.b, 0.32) : "#221c1c28"
+                        border.color: Theme.mhAccent
+                        border.width: 1
+
+                        RowLayout {
+                            id: syncShowInner
+                            anchors.centerIn: parent
+                            spacing: 6
+                            Text { text: "🔄"; font.pixelSize: mhWindow.fontSmall }
+                            Text {
+                                text: "Syncplay"
+                                color: Theme.textPrimary
+                                font.bold: true
+                                font.pixelSize: mhWindow.fontSmall
+                            }
+                        }
+
+                        MouseArea {
+                            id: syncShowMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: {
+                                if (!backend) return
+                                var t = (mhWindow.currentShowSummary && mhWindow.currentShowSummary.title) ? mhWindow.currentShowSummary.title : ""
+                                mhSyncplayDialog.openForWork(backend.currentPath, t)
+                            }
+                        }
+                    }
+
                     component OpenFindPill: Rectangle {
                         implicitHeight: Math.round(36 * mhWindow.s)
                         implicitWidth: openFindInner.implicitWidth + Math.round(22 * mhWindow.s)
@@ -1699,6 +1780,7 @@ ApplicationWindow {
                                 source: visible ? ("file://" + mhWindow.currentShowSummary.poster) : ""
                                 fillMode: Image.PreserveAspectCrop
                                 asynchronous: true
+                                cache: false
                                 smooth: true
                                 mipmap: true
                             }
@@ -1708,6 +1790,20 @@ ApplicationWindow {
                                 visible: !headerPosterBox.hasPoster
                                 text: "📺"
                                 font.pixelSize: Math.round((showHeaderBanner.layoutMode === 2 ? 24 : 32) * mhWindow.s)
+                            }
+
+                            MouseArea {
+                                anchors.fill: parent
+                                acceptedButtons: Qt.RightButton
+                                onClicked: function(mouse) {
+                                    if (!backend) return
+                                    mhContext.targetPath = backend.currentPath
+                                    mhContext.targetName = (mhWindow.currentShowSummary && mhWindow.currentShowSummary.title) ? mhWindow.currentShowSummary.title : "Show"
+                                    mhContext.showPath = backend.currentPath
+                                    mhContext.isDir = true
+                                    mhContext.isAiringItem = false
+                                    mhContext.popupSafe(headerPosterBox, mouse.x, mouse.y)
+                                }
                             }
                         }
 
@@ -1802,6 +1898,7 @@ ApplicationWindow {
                                 spacing: Math.round(8 * mhWindow.s)
 
                                 ShowResumePill {}
+                                SyncplayPill {}
                                 OpenFindPill {}
                             }
                         }
@@ -1812,6 +1909,10 @@ ApplicationWindow {
                             spacing: 8
 
                             ShowResumePill {
+                                Layout.alignment: Qt.AlignRight
+                            }
+
+                            SyncplayPill {
                                 Layout.alignment: Qt.AlignRight
                             }
 
@@ -2354,6 +2455,14 @@ ApplicationWindow {
         onRequestAiringLinkModal: function(aid, aTitle) {
             mhAiringLinkDialog.openForAiring(aid, aTitle)
         }
+        onRequestSyncplayPicker: function(workPath, workTitle) {
+            mhSyncplayDialog.openForWork(workPath, workTitle)
+        }
+    }
+
+    SyncplayPickerDialog {
+        id: mhSyncplayDialog
+        useMediaHubTheme: true
     }
 
     Dialog {

@@ -206,7 +206,8 @@ def main():
         has_restored_session = bool(backend.restoreLastSession and len(backend._tabs) > 0)
         first_p = cleaned_paths[0]
         if args.select and os.path.exists(first_p):
-            parent_d = first_p if os.path.isdir(first_p) else os.path.dirname(first_p)
+            norm_first = os.path.abspath(first_p).rstrip(os.sep) or os.sep
+            parent_d = os.path.dirname(norm_first) or os.sep
             if os.path.isdir(parent_d):
                 if has_restored_session:
                     backend.addTab(parent_d)

@@ -16,7 +16,7 @@ from urllib.parse import unquote
 from datetime import datetime
 from pathlib import Path
 from PySide6.QtCore import QObject, Slot, Property, Signal, QRunnable, QThreadPool, QFileSystemWatcher, QTimer, QUrl, Qt
-from PySide6.QtGui import QGuiApplication, QDrag, QPixmap, QPainter, QColor, QFont
+from PySide6.QtGui import QGuiApplication, QDrag, QPixmap, QPainter, QColor, QFont, QDesktopServices
 from PySide6.QtCore import QMimeData
 from core.models import FileListModel, MediaHubSectionModel
 from core.config import ConfigManager
@@ -179,6 +179,7 @@ CURATED_EXT_ICONS = {
     ".otf": ("font.svg", "OpenType Font"),
     ".woff": ("font.svg", "WOFF Font"),
     ".woff2": ("font.svg", "WOFF2 Font"),
+    ".ttc": ("font.svg", "TrueType Collection Font"),
     ".exe": ("exe.svg", "Executable Binary"),
     ".msi": ("installation.svg", "Windows Installer"),
     ".dll": ("dll.svg", "Dynamic Library"),
@@ -376,6 +377,24 @@ def _is_safe_extract_path(dest_dir: Path, member_name: str) -> bool:
     base_real = os.path.realpath(str(dest_dir))
     target_real = os.path.realpath(os.path.join(base_real, member_name))
     return target_real == base_real or target_real.startswith(base_real.rstrip(os.sep) + os.sep)
+
+
+def _is_hdr_currently_enabled() -> bool:
+    candidates = [
+        shutil.which("toggle-hdr.sh"),
+        str(Path.home() / ".local" / "bin" / "toggle-hdr.sh"),
+    ]
+    script_path = next((c for c in candidates if c and os.path.exists(c)), None)
+    if not script_path:
+        return False
+    try:
+        res = subprocess.run([script_path, "--status"], capture_output=True, text=True, timeout=3)
+        if res.returncode == 0:
+            out = (res.stdout or "").lower()
+            return "hdr" in out and "srgb" not in out
+    except Exception:
+        pass
+    return False
 
 
 def _run_toggle_hdr_script(arg: str):
@@ -1878,10 +1897,12 @@ class RecentScannerTask(QRunnable):
 
 class MediaHubBuilderTask(QRunnable):
     """Builds the smart rows for mediahub:// (Continue Watching, Recently Added Episodes, Next Up)."""
-    def __init__(self, backend_ref, signals):
+    def __init__(self, backend_ref, signals, force_poster_sync: bool = False, skip_network: bool = False):
         super().__init__()
         self.backend = backend_ref
         self.signals = signals
+        self.force_poster_sync = bool(force_poster_sync)
+        self.skip_network = bool(skip_network)
 
     def _format_ep_num(self, val: float) -> str:
         if float(val).is_integer():
@@ -1954,54 +1975,9 @@ class MediaHubBuilderTask(QRunnable):
         _, is_in_movie_dir = self.backend._check_path_in_media_library(target_path)
         jf_meta = self.backend.jf_bridge.get_cached_item(target_path)
 
-        # Ensure uncached show folders also fetch their official Jellyfin poster when running standalone --mh
-        if is_dir and self.backend.jf_bridge.is_enabled and (not jf_meta or not jf_meta.get("poster")):
-            try:
-                self.backend.jf_bridge.sync_directory_items_sync(
-                    str(p_obj.parent),
-                    [{"path": target_path, "name": p_obj.name, "is_dir": True}]
-                )
-                jf_meta = self.backend.jf_bridge.get_cached_item(target_path)
-            except Exception:
-                pass
-
-        # Ensure movies & uncached items fetch their official Jellyfin vertical poster
-        if not is_dir and self.backend.jf_bridge.is_enabled:
-            is_mov_candidate = is_in_movie_dir or (jf_meta and jf_meta.get("item_type") == "Movie")
-            if not jf_meta or (is_mov_candidate and not jf_meta.get("poster")):
-                try:
-                    self.backend.jf_bridge.sync_directory_items_sync(
-                        str(p_obj.parent),
-                        [{"path": target_path, "name": p_obj.name, "is_dir": False, "is_movie_item": is_mov_candidate}]
-                    )
-                    jf_meta = self.backend.jf_bridge.get_cached_item(target_path)
-                except Exception:
-                    pass
-            if jf_meta and jf_meta.get("item_id") and not jf_meta.get("poster") and (is_mov_candidate or jf_meta.get("item_type") == "Movie"):
-                poster_dl = self.backend.jf_bridge._ensure_poster_cached(
-                    jf_meta["item_id"],
-                    fallback_series_id=str(jf_meta.get("SeriesId") or ""),
-                    is_poster_target=True
-                )
-                if poster_dl:
-                    jf_meta["poster"] = poster_dl
-                    self.backend.jf_bridge._path_map[os.path.abspath(target_path)] = jf_meta
-                    self.backend.jf_bridge.save_cache()
-
         parent_jf = self.backend.jf_bridge.get_cached_item(str(p_obj.parent)) if not is_dir else {}
         if not parent_jf and not is_dir and self.backend.jf_bridge.is_season_folder_name(p_obj.parent.name):
             parent_jf = self.backend.jf_bridge.get_cached_item(str(p_obj.parent.parent))
-
-        if not is_dir and not is_in_movie_dir and not (jf_meta and jf_meta.get("poster")) and not (parent_jf and parent_jf.get("poster")) and self.backend.jf_bridge.is_enabled:
-            show_dir = p_obj.parent.parent if self.backend.jf_bridge.is_season_folder_name(p_obj.parent.name) else p_obj.parent
-            try:
-                self.backend.jf_bridge.sync_directory_items_sync(
-                    str(show_dir.parent),
-                    [{"path": str(show_dir), "name": show_dir.name, "is_dir": True}]
-                )
-                parent_jf = self.backend.jf_bridge.get_cached_item(str(show_dir))
-            except Exception:
-                pass
 
         is_movie_flag = bool(is_in_movie_dir or (jf_meta and jf_meta.get("item_type") == "Movie"))
         poster = override_poster or (jf_meta.get("poster") if jf_meta else "") or (parent_jf.get("poster") if parent_jf else "")
@@ -2092,6 +2068,7 @@ class MediaHubBuilderTask(QRunnable):
 
     def run(self):
         self._unprobed_hdr_items = []
+        self.backend.jf_bridge.reload_cache_from_disk()
         rows_cfg = self.backend.getMediaHubRowConfig()
         hidden_map = dict(self.backend.config_mgr.get("media_hub_hidden", {}) or {})
         dirty_hidden = False
@@ -2112,7 +2089,7 @@ class MediaHubBuilderTask(QRunnable):
 
         # 1. Continue Watching (Merge Jellyfin Resume + Local In-Progress)
         cw_map = {}
-        if self.backend.jf_bridge.is_enabled:
+        if not self.skip_network and self.backend.jf_bridge.is_enabled:
             self.backend._last_internal_progress_ts = time.time()
             for loc_p, meta in self.backend.jf_bridge.fetch_resume_items_sync():
                 if not meta.get("watched", False) and (meta.get("progress", 0.0) > 0.01 or meta.get("position", 0.0) > 10.0):
@@ -2169,7 +2146,7 @@ class MediaHubBuilderTask(QRunnable):
         seen_next_paths = {x["path"] for x in continue_items}
         seen_series = set()
 
-        if self.backend.jf_bridge.is_enabled:
+        if not self.skip_network and self.backend.jf_bridge.is_enabled:
             for loc_p, meta in self.backend.jf_bridge.fetch_next_up_items_sync():
                 if loc_p in seen_next_paths:
                     continue
@@ -2562,6 +2539,7 @@ class MediaHubBuilderTask(QRunnable):
 
 class FileManagerBackend(QObject):
     currentPathChanged = Signal()
+    jellyfinSyncLogChanged = Signal()
     breadcrumbsChanged = Signal()
     canGoBackChanged = Signal()
     canGoForwardChanged = Signal()
@@ -2608,6 +2586,7 @@ class FileManagerBackend(QObject):
     renameConflictDetected = Signal(str, str, str)
     trashInfoChanged = Signal()
     searchResultsChanged = Signal()
+    searchStateChanged = Signal()
     searchScopeChanged = Signal()
     searchFiltersChanged = Signal()
     analyzerStateChanged = Signal()
@@ -2622,6 +2601,9 @@ class FileManagerBackend(QObject):
     folderMediaSummaryChanged = Signal(str, dict)
     requestRefreshSignal = Signal()
     scrollToSelectionRequested = Signal()
+    scrollToRowRequested = Signal(int, bool)
+    driveMountedNavigate = Signal(str)
+    fontInstallConflictPrompt = Signal(dict)
     directoryModelLoaded = Signal(str)
     defaultOpenRulesChanged = Signal()
     automationsChanged = Signal()
@@ -2639,8 +2621,8 @@ class FileManagerBackend(QObject):
         self.picker_ctx = PickerContext(self)
 
         self._default_view_mode = self.config_mgr.get("view_mode", "details")
-        self._default_sort_by = self.config_mgr.get("sort_by", "name")
-        self._default_sort_ascending = self.config_mgr.get("sort_ascending", True)
+        self._default_sort_by = self.config_mgr.get("sort_by", "modified")
+        self._default_sort_ascending = self.config_mgr.get("sort_ascending", False)
 
         self._view_mode = self._default_view_mode
         self._icon_gallery_items = []
@@ -2700,8 +2682,8 @@ class FileManagerBackend(QObject):
         self._grid_columns = self.config_mgr.get("grid_columns", 0)
         self._grid_style = self.config_mgr.get("grid_style", "floating")
         self._sidebar_mode = self.config_mgr.get("sidebar_mode", "auto")
-        self._sort_by = self.config_mgr.get("sort_by", "name")
-        self._sort_ascending = self.config_mgr.get("sort_ascending", True)
+        self._sort_by = self.config_mgr.get("sort_by", "modified")
+        self._sort_ascending = self.config_mgr.get("sort_ascending", False)
         self._transparent_blur = self.config_mgr.get("transparent_blur", True)
         self._show_hidden = bool(self.config_mgr.get("show_hidden", False))
         self._swap_mouse_buttons = bool(self.config_mgr.get("swap_mouse_buttons", False))
@@ -2714,6 +2696,9 @@ class FileManagerBackend(QObject):
         self._is_loading_media_hub = False
         self._media_hub_build_in_flight = False
         self._media_hub_rebuild_pending = False
+        self._bg_hub_sync_in_flight = False
+        self._cache_sync_file = self.config_mgr.config_dir / "cache_sync_state.json"
+        self._last_cache_sync_gen = 0.0
         self._last_internal_progress_ts = 0.0
         self._available_seasons = []
         self._selected_season = -1
@@ -2727,11 +2712,15 @@ class FileManagerBackend(QObject):
         self._selected_paths = []
         self._last_selected_row = -1
         self._search_results = []
+        self._search_visible = False
+        self._last_search_row = -1
         self._search_scope = "recursive"
         self._search_match_mode = "contains"
         self._search_target_type = "all"
         self._search_ext_filter = ""
         self._last_search_query = ""
+        self._last_reload_reason = "navigate"
+        self._pending_scroll_target_path = ""
         self._is_analyzing_storage = False
         self._analyzer_total_size_str = "0 B"
         self._analyzer_item_count = 0
@@ -2811,7 +2800,8 @@ class FileManagerBackend(QObject):
         self._dir_reload_debounce = QTimer(self)
         self._dir_reload_debounce.setSingleShot(True)
         self._dir_reload_debounce.setInterval(120)
-        self._dir_reload_debounce.timeout.connect(self.refresh)
+        self._dir_reload_debounce.timeout.connect(self._on_watcher_refresh_timeout)
+        self.driveMountedNavigate.connect(self.navigateTo, Qt.ConnectionType.QueuedConnection)
         self.signals.requestRefresh.connect(self._trigger_immediate_refresh, Qt.ConnectionType.QueuedConnection)
         self.requestRefreshSignal.connect(self._trigger_immediate_refresh, Qt.ConnectionType.QueuedConnection)
 
@@ -2819,6 +2809,11 @@ class FileManagerBackend(QObject):
         self._progress_reload_debounce.setSingleShot(True)
         self._progress_reload_debounce.setInterval(450)
         self._progress_reload_debounce.timeout.connect(self._apply_debounced_progress_reload)
+
+        self._shared_cache_reload_debounce = QTimer(self)
+        self._shared_cache_reload_debounce.setSingleShot(True)
+        self._shared_cache_reload_debounce.setInterval(180)
+        self._shared_cache_reload_debounce.timeout.connect(self._apply_shared_cache_invalidation)
 
         self._session_save_debounce = QTimer(self)
         self._session_save_debounce.setSingleShot(True)
@@ -2831,7 +2826,7 @@ class FileManagerBackend(QObject):
         self.mounts_watcher = QFileSystemWatcher(self)
         if os.path.exists("/proc/mounts"):
             self.mounts_watcher.addPath("/proc/mounts")
-        for media_root in ("/run/media", f"/run/media/{os.environ.get('USER', '')}", "/media", "/mnt"):
+        for media_root in ("/run/media", f"/run/media/{os.environ.get('USER', '')}", "/media", "/mnt", "/dev/disk/by-uuid", "/dev/disk/by-label"):
             if os.path.isdir(media_root):
                 self.mounts_watcher.addPath(media_root)
         self.mounts_watcher.fileChanged.connect(self._on_mounts_changed)
@@ -2843,6 +2838,10 @@ class FileManagerBackend(QObject):
                 self.config_mgr.save_progress()
             self.progress_watcher.addPath(str(self.config_mgr.progress_file))
             self.progress_watcher.addPath(str(self.config_mgr.config_dir))
+            if self.jf_bridge.cache_file.exists():
+                self.progress_watcher.addPath(str(self.jf_bridge.cache_file))
+            if self._cache_sync_file.exists():
+                self.progress_watcher.addPath(str(self._cache_sync_file))
             self.progress_watcher.fileChanged.connect(self._on_progress_file_changed_externally)
             self.progress_watcher.directoryChanged.connect(self._on_progress_dir_changed_externally)
 
@@ -3083,9 +3082,13 @@ class FileManagerBackend(QObject):
             return
         first_p = paths_list[0]
         if select_mode and os.path.exists(first_p):
-            parent_d = first_p if os.path.isdir(first_p) else os.path.dirname(first_p)
-            self.addTab(parent_d)
-            self.selectMultiplePaths(paths_list)
+            norm_first = os.path.abspath(first_p).rstrip(os.sep) or os.sep
+            parent_d = os.path.dirname(norm_first) or os.sep
+            if os.path.abspath(str(self._current_path)) == os.path.abspath(parent_d):
+                self.selectMultiplePaths(paths_list)
+            else:
+                self.addTab(parent_d)
+                self.selectMultiplePaths(paths_list)
             return
         for p in paths_list:
             if not p:
@@ -4066,15 +4069,111 @@ class FileManagerBackend(QObject):
                     pass
         self.daemonStateChanged.emit()
 
+    def _broadcast_shared_cache_invalidation(self, cleared_paths: list = None, full_clear: bool = False):
+        gen = round(time.time(), 4)
+        self._last_cache_sync_gen = gen
+        payload = {
+            "generation": gen,
+            "pid": os.getpid(),
+            "full_clear": bool(full_clear),
+            "cleared_paths": [os.path.abspath(p) for p in (cleared_paths or []) if p],
+        }
+        try:
+            self.config_mgr._atomic_write_json(self._cache_sync_file, payload, indent=2)
+        except Exception:
+            pass
+
+    def _apply_shared_cache_invalidation(self):
+        data = {}
+        if self._cache_sync_file.exists():
+            try:
+                with open(self._cache_sync_file, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+            except Exception:
+                data = {}
+        gen = float(data.get("generation", 0.0) or 0.0)
+        if gen > 0:
+            self._last_cache_sync_gen = max(self._last_cache_sync_gen, gen)
+        is_full = bool(data.get("full_clear", False))
+        cleared_paths = list(data.get("cleared_paths") or [])
+
+        self.jf_bridge.reload_cache_from_disk(force=True)
+        self.jf_bridge.clear_sync_cooldowns()
+
+        if is_full:
+            self.thumb_mgr.folder_cache.clear()
+            self.thumb_mgr.requested.clear()
+            self.thumb_mgr.requested_folders.clear()
+            self._folder_summary_cache.clear()
+            self._media_info_cache.clear()
+            self._ep_quick_details_cache.clear()
+            self.config_mgr._hdr_cache = self.config_mgr._load_hdr_cache()
+        elif cleared_paths:
+            for cp in cleared_paths:
+                norm_p = os.path.abspath(cp)
+                prefix = norm_p.rstrip(os.sep) + os.sep
+                parent_norm = os.path.dirname(norm_p)
+                for k in list(self.thumb_mgr.folder_cache.keys()):
+                    if k == norm_p or k.startswith(prefix):
+                        self.thumb_mgr.folder_cache.pop(k, None)
+                for k in list(self.thumb_mgr.requested):
+                    if k == norm_p or k.startswith(prefix):
+                        self.thumb_mgr.requested.discard(k)
+                for k in list(self.thumb_mgr.requested_folders):
+                    if k == norm_p or k.startswith(prefix):
+                        self.thumb_mgr.requested_folders.discard(k)
+                for k in list(self.config_mgr._hdr_cache.keys()):
+                    if k == norm_p or k.startswith(prefix):
+                        self.config_mgr._hdr_cache.pop(k, None)
+                for cache_dict in (self._folder_summary_cache, self._media_info_cache, self._ep_quick_details_cache):
+                    for k in list(cache_dict.keys()):
+                        if k == norm_p or k.startswith(prefix) or k == parent_norm:
+                            cache_dict.pop(k, None)
+
+        self.cacheSizeChanged.emit()
+        self.mediaLibraryStateChanged.emit()
+        if str(self._current_path) == "mediahub://":
+            self.refreshMediaHub(force_poster_sync=False)
+        elif self.isMediaLibraryView:
+            self.refresh()
+
+    def _check_external_shared_cache_change(self):
+        if self._cache_sync_file.exists():
+            try:
+                with open(self._cache_sync_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    gen = float(data.get("generation", 0.0) or 0.0)
+                    src_pid = int(data.get("pid", 0) or 0)
+                    if gen > self._last_cache_sync_gen and src_pid != os.getpid():
+                        self._shared_cache_reload_debounce.start()
+                        return
+            except Exception:
+                pass
+        if self.jf_bridge._get_cache_file_mtime() != self.jf_bridge._cache_file_mtime:
+            self._shared_cache_reload_debounce.start()
+
     def _on_progress_dir_changed_externally(self, _dir_path: str):
         p_str = str(self.config_mgr.progress_file)
         if os.path.exists(p_str) and p_str not in self.progress_watcher.files():
             self.progress_watcher.addPath(p_str)
             self._on_progress_file_changed_externally(p_str)
+        jf_str = str(self.jf_bridge.cache_file)
+        if os.path.exists(jf_str) and jf_str not in self.progress_watcher.files():
+            self.progress_watcher.addPath(jf_str)
+        cs_str = str(self._cache_sync_file)
+        if os.path.exists(cs_str) and cs_str not in self.progress_watcher.files():
+            self.progress_watcher.addPath(cs_str)
+        self._check_external_shared_cache_change()
 
     def _on_progress_file_changed_externally(self, path_str: str):
         if os.path.exists(path_str) and path_str not in self.progress_watcher.files():
             self.progress_watcher.addPath(path_str)
+        if path_str == str(self._cache_sync_file) or path_str == str(self.jf_bridge.cache_file):
+            self._check_external_shared_cache_change()
+            return
         if (time.time() - getattr(self, "_last_internal_progress_ts", 0.0)) < 1.8:
             return
         self._progress_reload_debounce.start()
@@ -4279,8 +4378,38 @@ class FileManagerBackend(QObject):
         hidden = self.config_mgr.get("media_hub_hidden", {})
         return len(hidden) if isinstance(hidden, dict) else 0
 
+    def _trigger_background_mediahub_sync(self, force_poster_sync: bool = False):
+        if getattr(self, "_bg_hub_sync_in_flight", False) or not self.jf_bridge.is_enabled or self._anonymous_mode:
+            return
+        self._bg_hub_sync_in_flight = True
+
+        def _bg_sync():
+            changed = False
+            try:
+                updated_posters = self.jf_bridge.refresh_all_posters_sync(force=force_poster_sync)
+                if updated_posters:
+                    changed = True
+                    for loc_p, meta in updated_posters.items():
+                        self.jf_signals.folderMetadataReady.emit(os.path.dirname(loc_p), {loc_p: meta})
+                    self._broadcast_shared_cache_invalidation(cleared_paths=list(updated_posters.keys()), full_clear=False)
+
+                resume_items = self.jf_bridge.fetch_resume_items_sync()
+                next_items = self.jf_bridge.fetch_next_up_items_sync()
+                if resume_items or next_items or force_poster_sync:
+                    changed = True
+            except Exception:
+                pass
+            finally:
+                self._bg_hub_sync_in_flight = False
+                if changed and str(self._current_path) == "mediahub://":
+                    task = MediaHubBuilderTask(self, self.signals, force_poster_sync=False, skip_network=True)
+                    self.thread_pool.start(task)
+
+        self._run_bg_task(_bg_sync)
+
     @Slot()
-    def refreshMediaHub(self):
+    @Slot(bool)
+    def refreshMediaHub(self, force_poster_sync: bool = False):
         if self._media_hub_build_in_flight:
             self._media_hub_rebuild_pending = True
             return
@@ -4290,8 +4419,11 @@ class FileManagerBackend(QObject):
         if not self._media_hub_sections and not self._is_loading_media_hub:
             self._is_loading_media_hub = True
             self.mediaHubDataChanged.emit()
-        task = MediaHubBuilderTask(self, self.signals)
+        # Always paint INSTANTLY from local cache first (< 0.1s), then sync Jellyfin asynchronously in background!
+        task = MediaHubBuilderTask(self, self.signals, force_poster_sync=False, skip_network=True)
         self.thread_pool.start(task)
+        if self.jf_bridge.is_enabled and not self._anonymous_mode:
+            self._trigger_background_mediahub_sync(force_poster_sync=force_poster_sync)
 
     def _on_media_hub_sections_ready(self, sections: list):
         self._media_hub_build_in_flight = False
@@ -4564,6 +4696,8 @@ class FileManagerBackend(QObject):
     def syncJellyfinAndRefresh(self):
         """Fast shortcut (Ctrl+R) to force-sync Jellyfin and refresh Find immediately."""
         self.config_mgr.reload_progress_from_disk()
+        self.jf_bridge.reload_cache_from_disk(force=True)
+        self._folder_summary_cache.clear()
         if self.jf_bridge.is_enabled:
             self.jf_bridge._server_online = True
             self.jf_bridge._last_fail_ts = 0.0
@@ -4571,7 +4705,12 @@ class FileManagerBackend(QObject):
             self.toastMessage.emit("🔄 Syncing latest progress & metadata with Jellyfin...")
         else:
             self.toastMessage.emit("⟳ Refreshed folder")
-        self.refresh()
+        if str(self._current_path) == "mediahub://":
+            self.refreshMediaHub(force_poster_sync=True)
+        else:
+            self.refresh()
+            if self.isMediaLibraryView:
+                self.mediaLibraryStateChanged.emit()
 
     # ==========================================================================
     # Jellyfin Server Settings & Metadata Sync
@@ -4786,8 +4925,16 @@ class FileManagerBackend(QObject):
             if k == norm_p or k.startswith(prefix):
                 self.config_mgr._hdr_cache.pop(k, None)
         self.config_mgr.save_hdr_cache()
+        parent_norm = os.path.dirname(norm_p)
+        for cache_dict in (self._folder_summary_cache, self._media_info_cache, self._ep_quick_details_cache):
+            for k in list(cache_dict.keys()):
+                if k == norm_p or k.startswith(prefix) or k == parent_norm:
+                    cache_dict.pop(k, None)
         self.jf_bridge.clear_cache_for_path(norm_p)
+        self.jf_bridge.clear_sync_cooldowns()
+        self._broadcast_shared_cache_invalidation(cleared_paths=[norm_p], full_clear=False)
         self.cacheSizeChanged.emit()
+        self.mediaLibraryStateChanged.emit()
         self.toastMessage.emit(f"🧹 Cleared local cache for '{Path(norm_p).name}' — Refreshing from server...")
         self.syncJellyfinAndRefresh()
 
@@ -4818,9 +4965,15 @@ class FileManagerBackend(QObject):
 
         mode_lines = []
         overridden_keys = set()
+        in_named_profile = False
         for raw_ln in mode_raw.splitlines():
             ln = raw_ln.strip()
             if not ln or ln.startswith("#"):
+                continue
+            if ln.startswith("["):
+                in_named_profile = True
+            elif not in_named_profile and ln.lower().startswith(("profile-cond=", "profile_cond=")):
+                # Bare profile-cond outside a named [profile] corrupts [default] in mpv 0.42!
                 continue
             if "=" in ln and not ln.startswith("["):
                 k = _normalize_key(ln.split("=", 1)[0])
@@ -4945,15 +5098,19 @@ class FileManagerBackend(QObject):
                 cmd.append("--fs")
             if self._anonymous_mode:
                 cmd.append("--no-save-position-on-quit")
-            _, is_movie_entity = self._check_path_in_media_library(abs_clicked)
+            in_media_lib, is_movie_entity = self._check_path_in_media_library(abs_clicked)
             jf_cached_entity = self.jf_bridge.get_cached_item(abs_clicked) or {}
+            is_media_library_item = bool(in_media_lib or jf_cached_entity.get("item_id"))
+            is_standalone_playback = not is_media_library_item
+            if is_standalone_playback:
+                cmd.append("--script-opts-append=iosd-force_standalone=yes")
             parent_d_name = os.path.basename(os.path.dirname(abs_clicked)).lower()
             is_movie_by_folder = any(k in parent_d_name for k in ("movie", "movies", "film", "films", "أفلام", "افلام"))
             is_movie_playback = bool(is_movie_entity or is_movie_by_folder or jf_cached_entity.get("item_type") == "Movie")
             parent_d = os.path.dirname(abs_clicked)
 
-            if is_movie_playback:
-                # Treat movies as independent standalone entities rather than sequential folder episodes
+            if is_movie_playback or is_standalone_playback:
+                # Treat movies and non-media-library videos as independent standalone entities
                 vids = [abs_clicked]
             else:
                 # Always discover real video files directly from parent_d so MPV never inherits stale/Date-Modified UI order
@@ -4987,22 +5144,25 @@ class FileManagerBackend(QObject):
 
             # Fetch AniList/Jikan episode titles fallback if this folder is linked in Airing Tracker
             airing_ep_titles = {}
-            if not is_movie_playback:
+            if not is_movie_playback and not is_standalone_playback:
                 airing_aid = self._find_airing_id_for_folder(parent_d)
                 if airing_aid:
                     scheds = self.airing_tracker._load_json(self.airing_tracker.schedules_file)
                     if isinstance(scheds.get(airing_aid), dict):
                         airing_ep_titles = dict(scheds[airing_aid].get("episode_titles") or {})
 
-            playlist_m3u_or_file, start_idx, stream_to_local, sorted_vids_for_thumbs = self.jf_bridge.build_sorted_m3u8_playlist(
-                abs_clicked,
-                vids,
-                base_id=base_id,
-                airing_ep_titles=airing_ep_titles,
-                is_movie=is_movie_playback
-            )
+            if is_standalone_playback:
+                playlist_m3u_or_file, start_idx, stream_to_local, sorted_vids_for_thumbs = abs_clicked, 0, {}, [abs_clicked]
+            else:
+                playlist_m3u_or_file, start_idx, stream_to_local, sorted_vids_for_thumbs = self.jf_bridge.build_sorted_m3u8_playlist(
+                    abs_clicked,
+                    vids,
+                    base_id=base_id,
+                    airing_ep_titles=airing_ep_titles,
+                    is_movie=is_movie_playback
+                )
             thumbs_manifest = ""
-            if not is_movie_playback and len(sorted_vids_for_thumbs) > 1:
+            if not is_movie_playback and not is_standalone_playback and len(sorted_vids_for_thumbs) > 1:
                 thumbs_manifest = self.jf_bridge.prepare_mpv_thumbs_manifest(
                     sorted_vids_for_thumbs,
                     self.thumb_mgr,
@@ -5020,7 +5180,7 @@ class FileManagerBackend(QObject):
                 with open(sync_log_p, "w", encoding="utf-8") as slf:
                     slf.write(f"=== [{datetime.now().strftime('%H:%M:%S')}] [FIND] LAUNCH ===\n")
                     slf.write(f"[FIND] clicked={abs_clicked}\n")
-                    slf.write(f"[FIND] is_movie={is_movie_playback} start_idx={start_idx} playlist={playlist_m3u_or_file}\n")
+                    slf.write(f"[FIND] is_movie={is_movie_playback} in_media_lib={in_media_lib} standalone={is_standalone_playback} start_idx={start_idx} playlist={playlist_m3u_or_file}\n")
                     slf.write(f"[FIND] thumbs_manifest={thumbs_manifest}\n")
                     if thumbs_manifest and os.path.exists(thumbs_manifest):
                         m_data = json.loads(Path(thumbs_manifest).read_text(encoding="utf-8"))
@@ -5209,7 +5369,13 @@ class FileManagerBackend(QObject):
     @Slot()
     @Slot(str)
     def addTab(self, path_str: str = ""):
-        target = path_str if path_str else str(self._current_path)
+        raw_t = path_str if path_str else str(self._current_path)
+        if raw_t.startswith("unmounted://"):
+            self.mountDrive(raw_t, True)
+            return
+        if self._search_visible:
+            self.hideSearchOverlay()
+        target = raw_t
         if target not in ("recent://", "trash://", "favorites://", "mediahub://") and not target.startswith("analyzer://"):
             target = os.path.expanduser(os.path.expandvars(target))
             if target.startswith("file://"):
@@ -5541,6 +5707,200 @@ class FileManagerBackend(QObject):
     def searchResults(self):
         return self._search_results
 
+    @Property(bool, notify=searchStateChanged)
+    def isSearchVisible(self) -> bool:
+        return bool(self._search_visible)
+
+    @Property(str, notify=searchStateChanged)
+    def searchQuery(self) -> str:
+        return str(self._last_search_query or "")
+
+    @Property(bool, notify=searchStateChanged)
+    def hasSavedSearch(self) -> bool:
+        return bool(str(self._last_search_query or "").strip()) or len(self._search_results) > 0
+
+    @Property(bool, notify=selectedPathsChanged)
+    def hasPendingScrollTarget(self) -> bool:
+        return bool(self._pending_scroll_target_path)
+
+    @Slot(result=int)
+    def consumePendingScrollRow(self) -> int:
+        if not self._pending_scroll_target_path:
+            return -1
+        row_idx = self.file_model.get_row_for_path(self._pending_scroll_target_path)
+        if row_idx >= 0:
+            self._pending_scroll_target_path = ""
+        return row_idx
+
+    @Slot()
+    def hideSearchOverlay(self):
+        if self._search_visible:
+            self._search_visible = False
+            self.searchStateChanged.emit()
+
+    @Slot()
+    def showSearchOverlay(self):
+        if not self._search_visible:
+            self._search_visible = True
+            self.searchStateChanged.emit()
+
+    @Slot()
+    def clearSearch(self):
+        self._search_visible = False
+        self._last_search_query = ""
+        self._search_results = []
+        self._last_search_row = -1
+        self.search_mgr.query("")
+        self.searchResultsChanged.emit()
+        self.searchStateChanged.emit()
+
+    @Slot(str, result=str)
+    def getParentDir(self, path_str: str) -> str:
+        if not path_str:
+            return str(self._current_path)
+        norm = os.path.abspath(path_str).rstrip(os.sep) or os.sep
+        return os.path.dirname(norm) or os.sep
+
+    def _prune_or_update_search_results(self, removed_paths: list = None, renamed_pair: tuple = None):
+        if not self._search_results:
+            return
+        changed = False
+        if removed_paths:
+            rem_set = {os.path.abspath(p) for p in removed_paths if p}
+            new_res = [r for r in self._search_results if os.path.abspath(r.get("path", "")) not in rem_set]
+            if len(new_res) != len(self._search_results):
+                self._search_results = new_res
+                changed = True
+        if renamed_pair:
+            old_p, new_p = os.path.abspath(renamed_pair[0]), os.path.abspath(renamed_pair[1])
+            new_name = os.path.basename(new_p)
+            updated = []
+            for r in self._search_results:
+                rp = os.path.abspath(r.get("path", ""))
+                if rp == old_p:
+                    nr = dict(r)
+                    nr["path"] = new_p
+                    nr["name"] = new_name
+                    updated.append(nr)
+                    changed = True
+                elif rp.startswith(old_p.rstrip(os.sep) + os.sep):
+                    nr = dict(r)
+                    nr["path"] = new_p + rp[len(old_p):]
+                    updated.append(nr)
+                    changed = True
+                else:
+                    updated.append(r)
+            self._search_results = updated
+        if changed:
+            self.searchResultsChanged.emit()
+            self.searchStateChanged.emit()
+
+    @Slot(str, str, bool, str, str, str)
+    @Slot(str, str, bool, str, str, str, int)
+    def selectSearchItem(self, path: str, name: str, is_dir: bool, size: str, modified: str, file_type: str, modifiers: int = 0):
+        row_idx = -1
+        for i, itm in enumerate(self._search_results):
+            if itm.get("path") == path:
+                row_idx = i
+                break
+
+        ctrl_pressed = bool(modifiers & Qt.KeyboardModifier.ControlModifier.value)
+        shift_pressed = bool(modifiers & Qt.KeyboardModifier.ShiftModifier.value)
+
+        if shift_pressed and self._last_search_row >= 0 and row_idx >= 0:
+            start_r = min(self._last_search_row, row_idx)
+            end_r = max(self._last_search_row, row_idx)
+            range_paths = [self._search_results[r]["path"] for r in range(start_r, end_r + 1) if self._search_results[r].get("path")]
+            if ctrl_pressed:
+                merged = list(self._selected_paths)
+                for rp in range_paths:
+                    if rp not in merged:
+                        merged.append(rp)
+                self._selected_paths = merged
+            else:
+                self._selected_paths = range_paths
+        elif ctrl_pressed:
+            cur_list = list(self._selected_paths)
+            if path in cur_list:
+                cur_list.remove(path)
+            else:
+                cur_list.append(path)
+            self._selected_paths = cur_list
+            self._last_search_row = row_idx
+        else:
+            self._selected_paths = [path] if path else []
+            self._last_search_row = row_idx
+
+        self.selectedPathsChanged.emit()
+
+        if len(self._selected_paths) == 1:
+            sel_p = self._selected_paths[0]
+            ent = next((r for r in self._search_results if r.get("path") == sel_p), None)
+            if ent:
+                self._selected_item = dict(ent)
+            else:
+                self._selected_item = {
+                    "path": path,
+                    "name": name,
+                    "is_dir": is_dir,
+                    "size": size,
+                    "modified": modified,
+                    "type": file_type
+                }
+            self.selectedItemChanged.emit()
+        elif len(self._selected_paths) > 1:
+            self._selected_item = {
+                "path": self._selected_paths[0],
+                "name": f"{len(self._selected_paths)} Items Selected",
+                "is_dir": False,
+                "is_multi": True,
+                "multi_count": len(self._selected_paths),
+                "size": "Calculating total size...",
+                "modified": "",
+                "type": "Multiple Selection",
+                "thumb": "",
+                "folder_previews": []
+            }
+            self.selectedItemChanged.emit()
+            token = f"sel_search_{time.time()}_{len(self._selected_paths)}"
+            self._selection_calc_token = token
+            ms_task = MultiSelectionSizeTask(self._selected_paths, token, self.signals)
+            self.thread_pool.start(ms_task)
+        else:
+            self._selected_item = {}
+            self.selectedItemChanged.emit()
+
+    @Slot()
+    def selectAllInSearch(self):
+        all_paths = [r["path"] for r in self._search_results if r.get("path")]
+        if not all_paths:
+            return
+        self._selected_paths = all_paths
+        self._last_search_row = 0
+        self.selectedPathsChanged.emit()
+        if len(all_paths) == 1:
+            r0 = self._search_results[0]
+            self._selected_item = dict(r0)
+            self.selectedItemChanged.emit()
+        else:
+            self._selected_item = {
+                "path": all_paths[0],
+                "name": f"{len(all_paths)} Items Selected",
+                "is_dir": False,
+                "is_multi": True,
+                "multi_count": len(all_paths),
+                "size": "Calculating total size...",
+                "modified": "",
+                "type": "Multiple Selection",
+                "thumb": "",
+                "folder_previews": []
+            }
+            self.selectedItemChanged.emit()
+            token = f"sel_search_all_{time.time()}_{len(all_paths)}"
+            self._selection_calc_token = token
+            ms_task = MultiSelectionSizeTask(self._selected_paths, token, self.signals)
+            self.thread_pool.start(ms_task)
+
     def _on_cache_size_calculated(self, size_str: str):
         if self._cached_cache_size_str != size_str:
             self._cached_cache_size_str = size_str
@@ -5693,6 +6053,10 @@ class FileManagerBackend(QObject):
         else:
             self.refresh()
 
+    def _on_watcher_refresh_timeout(self):
+        self._last_reload_reason = "watcher"
+        self.refresh()
+
     def _on_dir_changed_externally(self, path):
         if path == str(self._current_path):
             self._dir_reload_debounce.start()
@@ -5714,6 +6078,7 @@ class FileManagerBackend(QObject):
     def _on_search_results_ready(self, results):
         self._search_results = results
         self.searchResultsChanged.emit()
+        self.searchStateChanged.emit()
 
     def _update_history_state(self):
         self.canGoBackChanged.emit()
@@ -5917,8 +6282,10 @@ class FileManagerBackend(QObject):
     def _get_indexable_roots(self):
         roots = [str(Path.home())]
         for d in self.getDrives():
+            if not d.get("mounted", True):
+                continue
             mp = d.get("path", "")
-            if mp and mp != "/" and os.path.exists(mp) and mp not in roots:
+            if mp and mp != "/" and not mp.startswith("unmounted://") and os.path.exists(mp) and mp not in roots:
                 roots.append(mp)
         return roots
 
@@ -5930,8 +6297,10 @@ class FileManagerBackend(QObject):
         trash_dirs = [str(Path(home_trash).resolve())]
 
         for d in self.getDrives():
+            if not d.get("mounted", True):
+                continue
             mp = d.get("path", "")
-            if not mp or mp == "/":
+            if not mp or mp == "/" or mp.startswith("unmounted://"):
                 continue
             candidates = [
                 os.path.join(mp, f".Trash-{uid}", "files"),
@@ -6562,12 +6931,16 @@ class FileManagerBackend(QObject):
             display_entries = entries
 
         is_same_dir = (self.file_model._current_context_key == path_loaded)
+        prev_paths = {e.get("path", "") for e in self.file_model._entries} if is_same_dir else set()
+        reload_reason = self._last_reload_reason
+        self._last_reload_reason = "navigate"
+
         self.file_model.set_entries(display_entries, context_key=path_loaded)
-        self.directoryModelLoaded.emit(path_loaded)
 
         if self._pending_highlight_paths:
             to_sel = [p for p in self._pending_highlight_paths if self.file_model.get_row_for_path(p) >= 0]
             self._pending_highlight_paths = []
+            first_r = -1
             if to_sel:
                 self._selected_paths = to_sel
                 self.file_model.sync_selection_paths(self._selected_paths)
@@ -6576,11 +6949,64 @@ class FileManagerBackend(QObject):
                 if ent:
                     self._last_selected_row = first_r
                     self._selected_item = dict(ent)
+                self._pending_scroll_target_path = to_sel[0]
             self.selectedItemChanged.emit()
             self.selectedPathsChanged.emit()
-            if to_sel:
-                QTimer.singleShot(40, self.scrollToSelectionRequested.emit)
+            self.directoryModelLoaded.emit(path_loaded)
+            if to_sel and first_r >= 0:
+                self.scrollToRowRequested.emit(first_r, True)
+                QTimer.singleShot(50, self.scrollToSelectionRequested.emit)
+        elif is_same_dir and reload_reason in ("watcher", "transfer", "create") and prev_paths:
+            partial_suffixes = (".part", ".crdownload", ".tmp", ".aria2", ".!qb")
+            added_entries = [
+                e for e in display_entries
+                if e.get("path")
+                and e.get("path") not in prev_paths
+                and not e.get("is_missing_episode")
+                and not str(e.get("name", "")).lower().endswith(partial_suffixes)
+            ]
+            if 0 < len(added_entries) <= 50:
+                added_entries.sort(
+                    key=lambda x: (
+                        1 if x.get("is_dir") else 0,
+                        max(float(x.get("raw_mod", 0) or 0), float(x.get("raw_created", 0) or 0))
+                    ),
+                    reverse=True
+                )
+                primary = added_entries[0]
+                primary_path = primary.get("path", "")
+                primary_row = self.file_model.get_row_for_path(primary_path)
+                self._selected_paths = [e["path"] for e in added_entries]
+                self.file_model.sync_selection_paths(self._selected_paths)
+                self._last_selected_row = primary_row
+                self._selected_item = dict(primary)
+                self._pending_scroll_target_path = primary_path
+                self.selectedItemChanged.emit()
+                self.selectedPathsChanged.emit()
+                self.directoryModelLoaded.emit(path_loaded)
+                if primary_row >= 0:
+                    self.scrollToRowRequested.emit(primary_row, True)
+                    QTimer.singleShot(50, self.scrollToSelectionRequested.emit)
+            else:
+                self.directoryModelLoaded.emit(path_loaded)
+                if self._selected_paths:
+                    surviving = [p for p in self._selected_paths if self.file_model.get_row_for_path(p) >= 0]
+                    if surviving != self._selected_paths:
+                        self._selected_paths = surviving
+                        self.file_model.sync_selection_paths(self._selected_paths)
+                        if surviving:
+                            first_r = self.file_model.get_row_for_path(surviving[0])
+                            ent = self.file_model.get_entry_at(first_r)
+                            self._last_selected_row = first_r
+                            if ent and len(surviving) == 1:
+                                self._selected_item = dict(ent)
+                        else:
+                            self._selected_item = {}
+                            self._last_selected_row = -1
+                        self.selectedItemChanged.emit()
+                        self.selectedPathsChanged.emit()
         elif is_same_dir and self._selected_paths:
+            self.directoryModelLoaded.emit(path_loaded)
             surviving = [p for p in self._selected_paths if self.file_model.get_row_for_path(p) >= 0]
             if surviving != self._selected_paths:
                 self._selected_paths = surviving
@@ -6603,6 +7029,9 @@ class FileManagerBackend(QObject):
             self._last_selected_row = -1
             self.selectedItemChanged.emit()
             self.selectedPathsChanged.emit()
+            self.directoryModelLoaded.emit(path_loaded)
+        else:
+            self.directoryModelLoaded.emit(path_loaded)
 
     def _load_recent_directory(self):
         self._current_path = "recent://"
@@ -6652,8 +7081,10 @@ class FileManagerBackend(QObject):
                     scan_roots.append((pd, 5 if pd != str(Path.home()) else 3))
 
             for drv in self.getDrives():
+                if not drv.get("mounted", True):
+                    continue
                 mp = drv.get("path", "")
-                if mp and mp != "/" and os.path.isdir(mp) and mp not in seen_r and mp not in hidden_mounts:
+                if mp and mp != "/" and not mp.startswith("unmounted://") and os.path.isdir(mp) and mp not in seen_r and mp not in hidden_mounts:
                     seen_r.add(mp)
                     scan_roots.append((mp, 5))
 
@@ -7396,6 +7827,9 @@ class FileManagerBackend(QObject):
 
     @Slot(str)
     def openEntry(self, file_path_str: str):
+        if file_path_str.startswith("unmounted://"):
+            self.mountDrive(file_path_str, True)
+            return
         if file_path_str.startswith("missing://"):
             self.toastMessage.emit("📥 This aired episode is not downloaded locally yet")
             return
@@ -7511,6 +7945,375 @@ class FileManagerBackend(QObject):
             return
         if shutil.which("mpv"):
             self._launch_in_mpv_with_tracking(file_path_str, hdr_mode=hdr_mode)
+
+    # ==========================================================================
+    # Syncplay Integration (Uses Stored Syncplay Config + Auto-HDR Pre-Enable)
+    # ==========================================================================
+
+    def _find_syncplay_binary(self) -> str:
+        for cand in ("syncplay", "Syncplay", "Syncplay.exe"):
+            found = shutil.which(cand)
+            if found:
+                return found
+        if sys.platform.startswith("win"):
+            for win_p in (
+                r"C:\Program Files (x86)\Syncplay\Syncplay.exe",
+                r"C:\Program Files\Syncplay\Syncplay.exe",
+            ):
+                if os.path.isfile(win_p):
+                    return win_p
+        return ""
+
+    def _find_syncplay_config_path(self):
+        candidates = []
+        if sys.platform.startswith("win"):
+            appdata = os.environ.get("APPDATA", "")
+            if appdata:
+                candidates.append(Path(appdata) / "syncplay.ini")
+            candidates.append(Path.home() / ".syncplay")
+        else:
+            xdg_cfg = os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+            candidates.extend([
+                Path(xdg_cfg) / "syncplay.ini",
+                Path.home() / ".config" / "syncplay.ini",
+                Path.home() / ".syncplay",
+            ])
+        for c in candidates:
+            if c.is_file():
+                return c
+        return None
+
+    def _read_syncplay_config(self) -> dict:
+        cfg_path = self._find_syncplay_config_path()
+        out = {
+            "config_path": str(cfg_path) if cfg_path else "",
+            "host": "",
+            "port": "",
+            "password": "",
+            "name": "",
+            "room": "",
+            "playerpath": "",
+        }
+        if not cfg_path:
+            return out
+        try:
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.read(str(cfg_path), encoding="utf-8-sig")
+            if cp.has_section("server_data"):
+                out["host"] = cp.get("server_data", "host", fallback="").strip()
+                out["port"] = cp.get("server_data", "port", fallback="").strip()
+                pw = cp.get("server_data", "password", fallback="").strip()
+                out["password"] = "" if pw.lower() in ("none", "") else pw
+            if cp.has_section("client_settings"):
+                out["name"] = cp.get("client_settings", "name", fallback="").strip()
+                out["room"] = cp.get("client_settings", "room", fallback="").strip()
+                out["playerpath"] = cp.get("client_settings", "playerpath", fallback="").strip()
+        except Exception:
+            pass
+        return out
+
+    @Slot(result=dict)
+    def getSyncplayStatus(self) -> dict:
+        bin_p = self._find_syncplay_binary()
+        cfg = self._read_syncplay_config()
+        configured = bool(cfg.get("host") and cfg.get("name") and cfg.get("room"))
+        return {
+            "available": bool(bin_p),
+            "binary": bin_p,
+            "host": cfg.get("host", ""),
+            "port": cfg.get("port", ""),
+            "room": cfg.get("room", ""),
+            "name": cfg.get("name", ""),
+            "playerpath": cfg.get("playerpath", ""),
+            "configured": configured,
+        }
+
+    @Slot(str, result=list)
+    def getSyncplayEpisodesForWork(self, work_path_str: str) -> list:
+        if not work_path_str or not os.path.exists(work_path_str):
+            return []
+        abs_work = os.path.abspath(work_path_str)
+        raw_files = []
+        partial_suffixes = (".aria2", ".part", ".crdownload", ".tmp", ".!qb")
+        if os.path.isfile(abs_work):
+            if Path(abs_work).suffix.lower() in VIDEO_EXTS:
+                raw_files.append(abs_work)
+        elif os.path.isdir(abs_work):
+            for root_d, dirs, files in os.walk(abs_work):
+                dirs[:] = sorted([d for d in dirs if not d.startswith(".")])
+                for fn in files:
+                    if fn.startswith("."):
+                        continue
+                    if Path(fn).suffix.lower() not in VIDEO_EXTS:
+                        continue
+                    fp = os.path.abspath(os.path.join(root_d, fn))
+                    if any(os.path.exists(fp + sfx) for sfx in partial_suffixes):
+                        continue
+                    raw_files.append(fp)
+
+        if not raw_files:
+            return []
+
+        def _ep_sort_key(fp: str):
+            c_meta = self.jf_bridge.get_cached_item(fp) or {}
+            p_sn, p_ep_f, _ = self.jf_bridge.parse_season_episode(os.path.basename(fp))
+            ep = c_meta.get("index_number")
+            ep_val = float(ep) if ep is not None else (p_ep_f if p_ep_f is not None else float("inf"))
+            sn = c_meta.get("season_number")
+            sn_val = int(sn) if sn is not None else (p_sn if p_sn is not None else 1)
+            nat = [int(c) if c.isdecimal() else c for c in re.split(r'(\d+)', os.path.basename(fp).lower())]
+            return (0 if ep_val != float("inf") else 1, ep_val, sn_val, nat)
+
+        raw_files.sort(key=_ep_sort_key)
+        resume_ep = self._find_resume_episode_in_folder(abs_work) if os.path.isdir(abs_work) else abs_work
+
+        out = []
+        for idx, fp in enumerate(raw_files, 1):
+            fn = os.path.basename(fp)
+            c_meta = self.jf_bridge.get_cached_item(fp) or {}
+            p_sn, p_ep_f, p_ep_s = self.jf_bridge.parse_season_episode(fn)
+            jf_ep = c_meta.get("index_number")
+            ep_str = str(int(jf_ep)) if jf_ep is not None else (p_ep_s or f"{idx:02d}")
+            sn_val = c_meta.get("season_number") if c_meta.get("season_number") is not None else p_sn
+            ep_title = str(c_meta.get("title") or "").strip()
+            p_info = self.config_mgr.get_media_progress(fp)
+            is_hdr = False
+            try:
+                c_hdr = self.config_mgr.get_cached_hdr(fp, os.path.getmtime(fp))
+                if c_hdr is not None:
+                    is_hdr = bool(c_hdr)
+            except OSError:
+                pass
+            out.append({
+                "path": fp,
+                "name": fn,
+                "ep_num": ep_str,
+                "title": ep_title,
+                "season_label": f"S{int(sn_val):02d}" if sn_val is not None else "",
+                "is_hdr": is_hdr,
+                "is_watched": bool(p_info.get("watched", False)),
+                "progress": float(p_info.get("progress", 0.0) or 0.0),
+                "is_resume_target": (fp == resume_ep),
+            })
+        return out
+
+    @Slot(str)
+    @Slot(str, int)
+    def launchInSyncplay(self, file_path_str: str, hdr_override: int = -1):
+        if not file_path_str or not os.path.isfile(file_path_str):
+            self.toastMessage.emit("⚠️ Target video file not found for Syncplay")
+            return
+        syncplay_bin = self._find_syncplay_binary()
+        if not syncplay_bin:
+            self.toastMessage.emit("⚠️ Syncplay is not installed or not in PATH")
+            return
+        abs_p = os.path.abspath(file_path_str)
+
+        def _syncplay_worker():
+            try:
+                self._ensure_media_daemon_running()
+
+                # 1. Detect & pre-enable HDR if needed
+                if hdr_override == 1:
+                    use_hdr = True
+                elif hdr_override == 0:
+                    use_hdr = False
+                else:
+                    use_hdr = False
+                    try:
+                        mtime = os.path.getmtime(abs_p)
+                        cached_hdr = self.config_mgr.get_cached_hdr(abs_p, mtime)
+                        if cached_hdr is None:
+                            cached_hdr = detect_video_hdr_sync(abs_p)
+                            self.config_mgr.set_cached_hdr(abs_p, mtime, cached_hdr)
+                            self.signals.hdrStatusDetected.emit(abs_p, cached_hdr)
+                        use_hdr = bool(cached_hdr and self._auto_play_hdr)
+                    except Exception:
+                        use_hdr = False
+
+                if use_hdr:
+                    was_hdr_on = _is_hdr_currently_enabled()
+                    _run_toggle_hdr_script("--on")
+                    if not was_hdr_on:
+                        # Give Hyprland time to complete the DP-1 10-bit HDR modeset before MPV creates its Wayland surface
+                        time.sleep(1.2)
+
+                # 2. Read stored Syncplay config & prepare auto-connect environment
+                cfg = self._read_syncplay_config()
+                conf_file = self._write_system_mpv_conf(hdr_mode=bool(use_hdr))
+                launch_env = dict(os.environ)
+
+                cfg_path_str = cfg.get("config_path", "")
+                if (
+                    not sys.platform.startswith("win")
+                    and cfg_path_str
+                    and os.path.isfile(cfg_path_str)
+                    and cfg.get("host")
+                    and cfg.get("name")
+                    and cfg.get("room")
+                ):
+                    try:
+                        rt_dir = _get_secure_runtime_dir()
+                        sp_cfg_dir = rt_dir / "syncplay_cfg"
+                        sp_cfg_dir.mkdir(parents=True, exist_ok=True)
+                        cp = configparser.ConfigParser(interpolation=None)
+                        cp.read(cfg_path_str, encoding="utf-8-sig")
+                        if not cp.has_section("client_settings"):
+                            cp.add_section("client_settings")
+                        cp.set("client_settings", "forceguiprompt", "False")
+                        if not cp.get("client_settings", "playerpath", fallback="").strip() and shutil.which("mpv"):
+                            cp.set("client_settings", "playerpath", shutil.which("mpv"))
+                        tmp_ini = sp_cfg_dir / "syncplay.ini"
+                        with open(tmp_ini, "w", encoding="utf-8") as sf:
+                            cp.write(sf)
+                        launch_env["XDG_CONFIG_HOME"] = str(sp_cfg_dir)
+                    except Exception:
+                        pass
+
+                # 3. Build Syncplay command using stored server/room/user config
+                cmd = [syncplay_bin, "--no-store"]
+                host = cfg.get("host", "")
+                port = cfg.get("port", "")
+                if host:
+                    host_arg = f"{host}:{port}" if (port and ":" not in host) else host
+                    cmd.extend(["-a", host_arg])
+                if cfg.get("name"):
+                    cmd.extend(["-n", cfg["name"]])
+                if cfg.get("room"):
+                    cmd.extend(["-r", cfg["room"]])
+                if cfg.get("password"):
+                    cmd.extend(["-p", cfg["password"]])
+
+                player_path = cfg.get("playerpath", "") or (shutil.which("mpv") or "")
+                if player_path:
+                    cmd.extend(["--player-path", player_path])
+
+                cmd.append(abs_p)
+
+                is_mpv = (not player_path) or ("mpv" in os.path.basename(player_path).lower())
+                if is_mpv:
+                    mpv_args = []
+                    # CRITICAL: Override Syncplay's default force-window=yes so MPV creates the Wayland Vulkan
+                    # surface ONCE with the HDR video loaded (prevents wp_color_manager_v1: CM Surface already exists crash!)
+                    mpv_args.append("--force-window=no")
+                    mpv_args.append("--script-opts-append=iosd-from_find=yes")
+                    # Keep user's real mpv config dir even if XDG_CONFIG_HOME points to syncplay_cfg
+                    mpv_cfg_dir = str(Path.home() / ".config" / "mpv")
+                    if os.path.isdir(mpv_cfg_dir):
+                        mpv_args.append(f"--config-dir={mpv_cfg_dir}")
+                    mpv_args.append(f"--include={conf_file}")
+                    if self._mpv_auto_fullscreen:
+                        mpv_args.append("--fs=yes")
+
+                    saved = dict(self.config_mgr.get_media_progress(abs_p))
+                    loaded_subs = set()
+                    ext_sub = saved.get("ext_sub", "")
+                    if ext_sub and os.path.exists(ext_sub):
+                        mpv_args.append(f"--sub-file={ext_sub}")
+                        loaded_subs.add(os.path.abspath(ext_sub))
+                    for auto_sub in find_matching_external_subs_for_video(abs_p):
+                        if auto_sub not in loaded_subs:
+                            mpv_args.append(f"--sub-file={auto_sub}")
+                            loaded_subs.add(auto_sub)
+
+                    _, is_movie_entity = self._check_path_in_media_library(abs_p)
+                    jf_cached = self.jf_bridge.get_cached_item(abs_p) or {}
+                    parent_name_low = os.path.basename(os.path.dirname(abs_p)).lower()
+                    is_mov = bool(
+                        is_movie_entity
+                        or jf_cached.get("item_type") == "Movie"
+                        or any(k in parent_name_low for k in ("movie", "movies", "film", "films", "أفلام", "افلام"))
+                    )
+                    clean_title = self.jf_bridge.format_iosd_media_title(abs_p, is_movie=is_mov)
+                    if clean_title:
+                        mpv_args.append(f"--force-media-title={clean_title}")
+
+                    cmd.append("--")
+                    cmd.extend(mpv_args)
+
+                sp_log = self.config_mgr.cache_dir / "syncplay_launch.log"
+                try:
+                    with open(sp_log, "a", encoding="utf-8") as lf:
+                        lf.write(f"\n=== [{datetime.now().isoformat()}] LAUNCH SYNCPLAY (HDR={use_hdr}) ===\n")
+                        lf.write(f"CMD: {' '.join(cmd)}\n")
+                except Exception:
+                    pass
+
+                jf_session_meta = {}
+                if self.jf_bridge.is_enabled and not self._anonymous_mode:
+                    try:
+                        jf_session_meta = self.jf_bridge.resolve_item_for_playback_sync(abs_p)
+                    except Exception:
+                        jf_session_meta = {}
+                elif self._anonymous_mode:
+                    cached_local_jf = self.jf_bridge.get_cached_item(abs_p)
+                    if cached_local_jf and cached_local_jf.get("chapters"):
+                        jf_session_meta = {
+                            "chapters": cached_local_jf.get("chapters", []),
+                            "title": cached_local_jf.get("title", ""),
+                        }
+
+                proc = subprocess.Popen(
+                    cmd,
+                    env=launch_env,
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE
+                )
+
+                # Write Syncplay manifest so media_daemon tracks progress read-only via Syncplay's child mpv IPC socket
+                try:
+                    rt_dir = _get_secure_runtime_dir()
+                    sp_meta_path = rt_dir / f"find_syncplay_{int(proc.pid)}_{int(time.time() * 1000)}.json"
+                    sp_meta_tmp = sp_meta_path.with_suffix(".tmp")
+                    sp_meta = {
+                        "is_syncplay": True,
+                        "syncplay_pid": int(proc.pid),
+                        "file_path": abs_p,
+                        "hdr_mode": bool(use_hdr),
+                        "anonymous_mode": bool(self._anonymous_mode),
+                        "initial_seek_done": True,
+                        "jellyfin": jf_session_meta,
+                    }
+                    with open(sp_meta_tmp, "w", encoding="utf-8") as smf:
+                        json.dump(sp_meta, smf, indent=2)
+                    os.replace(sp_meta_tmp, sp_meta_path)
+                except Exception:
+                    pass
+
+                room_info = f" ({cfg['room']} @ {host})" if (host and cfg.get("room")) else ""
+                hdr_info = " • HDR ON" if use_hdr else ""
+                self.toastMessage.emit(f"🔄 Syncplay launched{room_info}{hdr_info}")
+
+                def _watch_sp_early_exit(p=proc, lp=sp_log):
+                    time.sleep(3.0)
+                    rc = p.poll()
+                    if rc is not None and rc != 0:
+                        err_txt = ""
+                        try:
+                            raw_err = p.stderr.read() if p.stderr else b""
+                            err_txt = raw_err.decode("utf-8", errors="replace").strip()
+                            with open(lp, "a", encoding="utf-8") as lf:
+                                lf.write(f"!!! SYNCPLAY EXITED EARLY (rc={rc}) !!!\n{err_txt}\n")
+                        except Exception:
+                            pass
+                        self.toastMessage.emit(f"⚠️ Syncplay exited (code {rc}) — check ~/.cache/find/syncplay_launch.log")
+
+                self._run_bg_task(_watch_sp_early_exit)
+
+                if use_hdr:
+                    self._active_hdr_pids.add(int(proc.pid))
+                    def _wait_hdr_end(p=proc):
+                        try:
+                            p.wait()
+                        except Exception:
+                            pass
+                        self.signals.mpvHdrSessionEnded.emit(int(p.pid))
+                    self._run_bg_task(_wait_hdr_end)
+            except Exception as e:
+                self.toastMessage.emit(f"⚠️ Syncplay launch failed: {e}")
+
+        QThreadPool.globalInstance().start(_syncplay_worker)
 
     @Slot(str, result=str)
     def getDefaultApp(self, file_path_str: str):
@@ -7688,6 +8491,7 @@ class FileManagerBackend(QObject):
                 except Exception as e:
                     self.toastMessage.emit(f"⚠️ Duplicate failed: {e}")
             if ok_cnt > 0:
+                self._last_reload_reason = "transfer"
                 self.toastMessage.emit(f"✔ Duplicated {ok_cnt} item(s)")
                 self.signals.requestRefresh.emit()
 
@@ -7713,6 +8517,7 @@ class FileManagerBackend(QObject):
             new_abs = str(target)
             p.rename(target)
             self._undo_stack.append({"type": "rename", "old_path": old_abs, "new_path": new_abs})
+            self._prune_or_update_search_results(renamed_pair=(old_abs, new_abs))
             self.toastMessage.emit(f"✔ Renamed to '{clean_new}' (Ctrl+Z to Undo)")
             self.selectMultiplePaths([new_abs])
             self.refresh()
@@ -8093,6 +8898,7 @@ class FileManagerBackend(QObject):
                         elif operation == "copy":
                             _copy_path_with_progress(src, target)
                     self.signals.archiveFinished.emit(True, f"✔ {'Moved' if operation == 'move' else 'Copied'} {src.name}", [str(target)])
+                    self._last_reload_reason = "transfer"
                     self.signals.requestRefresh.emit()
                 except Exception as e:
                     self.signals.archiveFinished.emit(False, f"⚠️ Transfer failed ({src.name}): {e}", [])
@@ -8139,6 +8945,7 @@ class FileManagerBackend(QObject):
                         self._recent_extracted_dir = parent_d
                         self._recent_extracted_paths = norm_created
                         self._pending_highlight_paths = norm_created
+                        self._last_reload_reason = "transfer"
             self.refresh()
 
     @Slot(str, result=bool)
@@ -8446,6 +9253,9 @@ class FileManagerBackend(QObject):
         p = Path(file_path_str)
         parent = p.parent
         if parent.exists() and parent.is_dir():
+            if self._search_visible:
+                self.hideSearchOverlay()
+            self._pending_highlight_paths = [os.path.abspath(str(p))]
             self.navigateTo(str(parent))
             self.selectMultiplePaths([str(p)])
 
@@ -8466,6 +9276,8 @@ class FileManagerBackend(QObject):
 
     @Slot()
     def goBack(self):
+        if self._search_visible:
+            self.hideSearchOverlay()
         if self._history_idx > 0:
             self._history_idx -= 1
             self.load_directory(self._history[self._history_idx])
@@ -8474,6 +9286,8 @@ class FileManagerBackend(QObject):
 
     @Slot()
     def goForward(self):
+        if self._search_visible:
+            self.hideSearchOverlay()
         if self._history_idx < len(self._history) - 1:
             self._history_idx += 1
             self.load_directory(self._history[self._history_idx])
@@ -8488,6 +9302,11 @@ class FileManagerBackend(QObject):
     def navigateTo(self, path_str: str):
         if not path_str:
             return
+        if path_str.startswith("unmounted://"):
+            self.mountDrive(path_str, True)
+            return
+        if self._search_visible:
+            self.hideSearchOverlay()
         if path_str in ("recent://", "trash://", "favorites://", "mediahub://"):
             target = path_str
         elif path_str.startswith("trash:///") or path_str.startswith("trash:/"):
@@ -8551,7 +9370,7 @@ class FileManagerBackend(QObject):
             self._sort_ascending = not self._sort_ascending
         else:
             self._sort_by = sort_key
-            self._sort_ascending = True
+            self._sort_ascending = False if sort_key in ("modified", "created", "size") else True
 
         self.config_mgr.set_folder_view(str(self._current_path), self._view_mode, self._sort_by, self._sort_ascending)
         self.sortByChanged.emit()
@@ -9088,9 +9907,11 @@ class FileManagerBackend(QObject):
                 if ent:
                     self._last_selected_row = r
                     self._selected_item = dict(ent)
+                self._pending_scroll_target_path = matched[0]
                 self.selectedItemChanged.emit()
                 self.selectedPathsChanged.emit()
-                QTimer.singleShot(40, self.scrollToSelectionRequested.emit)
+                self.scrollToRowRequested.emit(r, True)
+                QTimer.singleShot(50, self.scrollToSelectionRequested.emit)
 
     def _get_unique_path(self, parent_dir: Path, base_name: str, ext: str = "") -> Path:
         target = parent_dir / f"{base_name}{ext}"
@@ -9147,6 +9968,7 @@ class FileManagerBackend(QObject):
                     f.write(content)
 
             self._pending_highlight_paths = [os.path.abspath(str(target))]
+            self._last_reload_reason = "create"
             self.refresh()
         except Exception as e:
             self.toastMessage.emit(f"⚠️ Failed to create item: {e}")
@@ -9259,6 +10081,7 @@ class FileManagerBackend(QObject):
 
         self.file_model.remove_paths_in_place(valid_targets)
         self.media_hub_model.remove_paths_in_place(valid_targets)
+        self._prune_or_update_search_results(removed_paths=valid_targets)
         if any(p in self._selected_paths or p == self._selected_item.get("path") for p in valid_targets):
             self.clearSelection()
         self._run_bg_task(_trash_worker)
@@ -9359,8 +10182,10 @@ class FileManagerBackend(QObject):
                 self.toastMessage.emit(f"🔥 Permanently deleted {deleted_count} item{'s' if deleted_count > 1 else ''}")
                 self.signals.requestRefresh.emit()
 
-        self.file_model.remove_paths_in_place([os.path.abspath(fp) for fp in targets if fp])
-        self.media_hub_model.remove_paths_in_place([os.path.abspath(fp) for fp in targets if fp])
+        del_abs = [os.path.abspath(fp) for fp in targets if fp]
+        self.file_model.remove_paths_in_place(del_abs)
+        self.media_hub_model.remove_paths_in_place(del_abs)
+        self._prune_or_update_search_results(removed_paths=del_abs)
         self.clearSelection()
         self._run_bg_task(_del_worker)
 
@@ -9413,10 +10238,63 @@ class FileManagerBackend(QObject):
         self.thumb_mgr.folder_cache.clear()
         self.thumb_mgr.requested.clear()
         self.thumb_mgr.requested_folders.clear()
+        self._folder_summary_cache.clear()
+        self._media_info_cache.clear()
+        self._ep_quick_details_cache.clear()
+        self.config_mgr._hdr_cache.clear()
+        self.config_mgr.save_hdr_cache()
+        self.jf_bridge.clear_all_cache()
+        self._broadcast_shared_cache_invalidation(full_clear=True)
+        self.mediaLibraryStateChanged.emit()
+        self.toastMessage.emit("🧹 Cleared all caches & poster data — Refreshing...")
+
         def _clear_all_async():
             self.config_mgr.clean_cache(force_all=True)
             self._refresh_cache_size_async()
+            if str(self._current_path) == "mediahub://":
+                self.refreshMediaHub(force_poster_sync=True)
+            else:
+                self.signals.requestRefresh.emit()
+
         self._run_bg_task(_clear_all_async)
+
+    @Slot(str, int, result=str)
+    def getJellyfinSyncLog(self, filter_mode: str = "all", max_lines: int = 400) -> str:
+        return self.jf_bridge.sync_logger.read_tail(filter_mode=filter_mode, max_lines=max_lines)
+
+    @Slot(result=dict)
+    def getJellyfinSyncLogStats(self) -> dict:
+        return self.jf_bridge.sync_logger.get_stats()
+
+    @Slot(str)
+    def copyJellyfinSyncLog(self, filter_mode: str = "all"):
+        text = self.jf_bridge.sync_logger.get_export_text(
+            filter_mode=filter_mode,
+            server_url=self.jf_bridge.api_url
+        )
+        cb = QGuiApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+            self.toastMessage.emit(f"📋 Copied Jellyfin diagnostic log ({filter_mode})")
+        else:
+            self.toastMessage.emit("⚠️ Clipboard unavailable")
+
+    @Slot()
+    def clearJellyfinSyncLog(self):
+        self.jf_bridge.sync_logger.clear()
+        self.jellyfinSyncLogChanged.emit()
+        self.toastMessage.emit("🧹 Jellyfin sync diagnostic log cleared")
+
+    @Slot()
+    def openJellyfinSyncLogFile(self):
+        log_p = self.jf_bridge.sync_logger.log_path
+        if not log_p.exists():
+            try:
+                log_p.parent.mkdir(parents=True, exist_ok=True)
+                log_p.write_text("", encoding="utf-8")
+            except Exception:
+                pass
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(log_p)))
 
     @Property(str, notify=searchScopeChanged)
     def searchScope(self) -> str:
@@ -9495,6 +10373,9 @@ class FileManagerBackend(QObject):
     @Slot(str)
     def searchFast(self, query: str):
         self._last_search_query = query
+        if query and query.strip():
+            self._search_visible = True
+        self.searchStateChanged.emit()
         self.search_mgr.query(
             query,
             scope=self._search_scope,
@@ -10241,43 +11122,261 @@ class FileManagerBackend(QObject):
                 pass
         return False
 
-    @Slot(str, str, result=int)
-    def installFontsToSystem(self, target_path_str: str, custom_dest_dir: str = "") -> int:
-        dest_dir = Path(os.path.expanduser(custom_dest_dir.strip())) if custom_dest_dir.strip() else Path(self.fontsInstallDir)
-        dest_dir.mkdir(parents=True, exist_ok=True)
+    def _probe_font_display_name(self, font_path: Path) -> str:
+        if shutil.which("fc-query"):
+            try:
+                res = subprocess.run(
+                    ["fc-query", "--format=%{family[0]}|%{style[0]}", str(font_path)],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    parts = res.stdout.strip().split("|", 1)
+                    fam = parts[0].strip()
+                    sty = parts[1].strip() if len(parts) > 1 else ""
+                    if fam:
+                        return f"{fam} ({sty})" if (sty and sty.lower() != "regular") else fam
+            except Exception:
+                pass
+        return font_path.stem
 
-        targets = list(self._selected_paths) if (target_path_str in self._selected_paths and len(self._selected_paths) > 1) else [target_path_str]
+    def _scan_existing_font_locations(self, dest_dir: Path) -> tuple:
+        user_by_name = {}
+        sys_by_name = {}
+        if sys.platform.startswith("win"):
+            user_dirs = [
+                dest_dir,
+                Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts",
+            ]
+            sys_dirs = [Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"]
+        else:
+            user_dirs = [
+                dest_dir,
+                Path.home() / ".local" / "share" / "fonts",
+                Path.home() / ".fonts",
+            ]
+            sys_dirs = [Path("/usr/local/share/fonts"), Path("/usr/share/fonts")]
+
+        seen_udirs = set()
+        for ud in user_dirs:
+            try:
+                ud_abs = os.path.abspath(str(ud))
+                if ud_abs in seen_udirs or not ud.is_dir():
+                    continue
+                seen_udirs.add(ud_abs)
+                for root_d, _, files in os.walk(ud_abs):
+                    for fn in files:
+                        if Path(fn).suffix.lower() in FONT_EXTS:
+                            user_by_name.setdefault(fn.lower(), os.path.join(root_d, fn))
+            except OSError:
+                pass
+
+        for sd in sys_dirs:
+            try:
+                if not sd.is_dir():
+                    continue
+                for root_d, _, files in os.walk(str(sd)):
+                    for fn in files:
+                        if Path(fn).suffix.lower() in FONT_EXTS:
+                            sys_by_name.setdefault(fn.lower(), os.path.join(root_d, fn))
+            except OSError:
+                pass
+
+        return user_by_name, sys_by_name
+
+    def _collect_font_files(self, target_path_str: str) -> list:
+        targets = (
+            list(self._selected_paths)
+            if (target_path_str in self._selected_paths and len(self._selected_paths) > 1)
+            else [target_path_str]
+        )
         font_files = []
+        seen = set()
         for tp in targets:
             if not tp or not os.path.exists(tp):
                 continue
             p = Path(tp)
             if p.is_file() and p.suffix.lower() in FONT_EXTS:
-                font_files.append(p)
+                ap = os.path.abspath(str(p))
+                if ap not in seen:
+                    seen.add(ap)
+                    font_files.append(p)
             elif p.is_dir():
                 for root_d, _, files in os.walk(str(p)):
                     for fn in files:
                         if Path(fn).suffix.lower() in FONT_EXTS:
-                            font_files.append(Path(root_d) / fn)
+                            fp = Path(root_d) / fn
+                            ap = os.path.abspath(str(fp))
+                            if ap not in seen:
+                                seen.add(ap)
+                                font_files.append(fp)
+        return font_files
 
-        installed_count = 0
-        for fp in font_files:
+    @staticmethod
+    def _sha256_file(path_obj: Path) -> str:
+        h = hashlib.sha256()
+        with open(str(path_obj), "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest()
+
+    @Slot(str, str)
+    def prepareFontInstall(self, target_path_str: str, custom_dest_dir: str = ""):
+        dest_dir = Path(os.path.expanduser(custom_dest_dir.strip())) if custom_dest_dir.strip() else Path(self.fontsInstallDir)
+        font_files = self._collect_font_files(target_path_str)
+        if not font_files:
+            self.toastMessage.emit("⚠️ No valid font files found to install")
+            return
+
+        def _analyze_worker():
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            user_map, sys_map = self._scan_existing_font_locations(dest_dir)
+            clean_files = []
+            conflicts = []
+
+            for fp in font_files:
+                src_abs = os.path.abspath(str(fp))
+                fn_low = fp.name.lower()
+                dest_cand = dest_dir / fp.name
+                existing_path = ""
+                is_sys = False
+
+                if dest_cand.exists() and os.path.abspath(str(dest_cand)) != src_abs:
+                    existing_path = os.path.abspath(str(dest_cand))
+                elif fn_low in user_map and os.path.abspath(user_map[fn_low]) != src_abs:
+                    existing_path = os.path.abspath(user_map[fn_low])
+                elif fn_low in sys_map:
+                    existing_path = os.path.abspath(sys_map[fn_low])
+                    is_sys = True
+
+                if existing_path and os.path.isfile(existing_path):
+                    identical = False
+                    src_size_b = 0
+                    ex_size_b = 0
+                    try:
+                        src_size_b = fp.stat().st_size
+                        ex_size_b = Path(existing_path).stat().st_size
+                        if src_size_b == ex_size_b:
+                            identical = (self._sha256_file(fp) == self._sha256_file(Path(existing_path)))
+                    except OSError:
+                        pass
+                    conflicts.append({
+                        "src": src_abs,
+                        "filename": fp.name,
+                        "font_name": self._probe_font_display_name(fp),
+                        "src_size": self._format_size(src_size_b),
+                        "existing_path": existing_path,
+                        "existing_size": self._format_size(ex_size_b),
+                        "identical": identical,
+                        "is_system_font": is_sys,
+                    })
+                else:
+                    clean_files.append(src_abs)
+
+            if not conflicts:
+                plan = [{"src": p, "action": "install"} for p in clean_files]
+                self._run_font_install_plan_sync(plan, dest_dir)
+            else:
+                self.fontInstallConflictPrompt.emit({
+                    "dest_dir": str(dest_dir),
+                    "clean_files": clean_files,
+                    "conflicts": conflicts,
+                    "total_count": len(font_files),
+                })
+
+        self._run_bg_task(_analyze_worker)
+
+    def _register_windows_font(self, dest_path: Path):
+        if not sys.platform.startswith("win"):
+            return
+        try:
+            import winreg
+            import ctypes
+            key_path = r"Software\Microsoft\Windows NT\CurrentVersion\Fonts"
+            label = f"{dest_path.stem} ({'OpenType' if dest_path.suffix.lower() == '.otf' else 'TrueType'})"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.SetValueEx(key, label, 0, winreg.REG_SZ, str(dest_path))
+            ctypes.windll.gdi32.AddFontResourceW(str(dest_path))
+            ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001D, 0, 0, 0x0002, 1000, None)
+        except Exception:
+            pass
+
+    def _run_font_install_plan_sync(self, plan_items: list, dest_dir: Path):
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        cnt_new = 0
+        cnt_rep = 0
+        cnt_both = 0
+        cnt_skip = 0
+        cnt_err = 0
+
+        for item in plan_items:
+            if not isinstance(item, dict):
+                continue
+            src_s = str(item.get("src") or "")
+            action = str(item.get("action") or "install")
+            if action == "skip":
+                cnt_skip += 1
+                continue
+            if not src_s or not os.path.isfile(src_s):
+                continue
+            fp = Path(src_s)
             try:
-                target_dest = dest_dir / fp.name
-                if os.path.abspath(str(fp)) != os.path.abspath(str(target_dest)):
+                if action == "keep_both":
+                    target_dest = self._get_unique_path(dest_dir, fp.stem, fp.suffix)
                     shutil.copy2(str(fp), str(target_dest))
-                installed_count += 1
+                    self._register_windows_font(target_dest)
+                    cnt_both += 1
+                else:
+                    target_dest = dest_dir / fp.name
+                    if os.path.abspath(str(fp)) != os.path.abspath(str(target_dest)):
+                        shutil.copy2(str(fp), str(target_dest))
+                    self._register_windows_font(target_dest)
+                    if action == "replace":
+                        cnt_rep += 1
+                    else:
+                        cnt_new += 1
+            except Exception:
+                cnt_err += 1
+
+        total_installed = cnt_new + cnt_rep + cnt_both
+        if total_installed > 0 and not sys.platform.startswith("win") and shutil.which("fc-cache"):
+            try:
+                subprocess.run(
+                    ["fc-cache", "-f", str(dest_dir)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30
+                )
             except Exception:
                 pass
 
-        if installed_count > 0 and shutil.which("fc-cache"):
-            subprocess.Popen(
-                ["fc-cache", "-f", str(dest_dir)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
-            self.toastMessage.emit(f"🔤 Installed {installed_count} font(s) to {dest_dir}")
-        return installed_count
+        parts = []
+        if cnt_new:
+            parts.append(f"{cnt_new} new")
+        if cnt_rep:
+            parts.append(f"{cnt_rep} replaced")
+        if cnt_both:
+            parts.append(f"{cnt_both} kept as copy")
+        if cnt_skip:
+            parts.append(f"{cnt_skip} skipped")
+        if cnt_err:
+            parts.append(f"{cnt_err} failed")
+        summary = ", ".join(parts) if parts else "No changes"
+        self.toastMessage.emit(f"🔤 Fonts: {summary}")
+
+    @Slot(list, str)
+    def executeFontInstallPlan(self, plan_items: list, dest_dir_str: str):
+        dest_dir = Path(os.path.expanduser(dest_dir_str.strip())) if dest_dir_str.strip() else Path(self.fontsInstallDir)
+        self._run_bg_task(lambda: self._run_font_install_plan_sync(list(plan_items), dest_dir))
+
+    @Slot(str, str, result=int)
+    def installFontsToSystem(self, target_path_str: str, custom_dest_dir: str = "") -> int:
+        self.prepareFontInstall(target_path_str, custom_dest_dir)
+        return 0
 
     # ==========================================================================
     # 5. Default System File Manager Registration
@@ -10364,24 +11463,153 @@ class FileManagerBackend(QObject):
             self.toastMessage.emit("✔ Find is now registered as the Default File Manager")
         return ok
 
+    def _lookup_dev_and_mount_in_proc(self, mount_or_dev: str) -> tuple:
+        """Returns (device_path, mount_path) resolved from /proc/mounts."""
+        target_s = str(mount_or_dev or "").strip()
+        target_real = os.path.realpath(target_s) if target_s.startswith("/dev/") else ""
+        try:
+            with open("/proc/mounts", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.strip().split()
+                    if len(parts) < 3:
+                        continue
+                    dev, raw_mount = parts[0], parts[1]
+                    raw_bytes = re.sub(
+                        rb'\\([0-7]{3})',
+                        lambda m: bytes([int(m.group(1), 8)]),
+                        raw_mount.encode("utf-8", errors="surrogateescape")
+                    )
+                    mp = raw_bytes.decode("utf-8", errors="replace")
+                    if mp == target_s or dev == target_s:
+                        return dev, mp
+                    if target_real and dev.startswith("/dev/") and os.path.realpath(dev) == target_real:
+                        return dev, mp
+        except Exception:
+            pass
+        if target_s.startswith("/dev/"):
+            return target_s, ""
+        return "", target_s
+
+    @Slot(str)
+    @Slot(str, bool)
+    def mountDrive(self, device_or_uri: str, open_after: bool = True):
+        raw = str(device_or_uri or "").strip()
+        if not raw:
+            return
+        target = raw[len("unmounted://"):] if raw.startswith("unmounted://") else raw
+
+        def _mount_worker():
+            mount_path = ""
+            err_msg = ""
+            try:
+                if sys.platform.startswith("win"):
+                    if target.startswith("win:"):
+                        _, d_num, p_num = target.split(":", 2)
+                        ps_cmd = (
+                            f"Add-PartitionAccessPath -DiskNumber {int(d_num)} -PartitionNumber {int(p_num)} -AssignDriveLetter; "
+                            f"(Get-Partition -DiskNumber {int(d_num)} -PartitionNumber {int(p_num)}).DriveLetter"
+                        )
+                        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=30.0)
+                        if res.returncode == 0:
+                            letter = res.stdout.strip().splitlines()[-1].strip().rstrip(":") if res.stdout.strip() else ""
+                            if letter:
+                                mount_path = f"{letter}:\\"
+                        else:
+                            err_msg = (res.stderr or res.stdout or "Windows mount failed").strip()
+                else:
+                    if not target.startswith("/dev/"):
+                        self.toastMessage.emit(f"⚠️ Invalid device path: {target}")
+                        return
+                    if shutil.which("udisksctl"):
+                        res = subprocess.run(
+                            ["udisksctl", "mount", "-b", target],
+                            capture_output=True,
+                            text=True,
+                            timeout=60.0
+                        )
+                        if res.returncode == 0:
+                            m = re.search(r"Mounted\s+.+?\s+at\s+(.+?)\.?$", res.stdout.strip())
+                            if m:
+                                mount_path = m.group(1).strip()
+                        else:
+                            err_msg = (res.stderr or res.stdout or "").strip()
+                    if not mount_path and shutil.which("gio") and "cancel" not in err_msg.lower() and "dismissed" not in err_msg.lower():
+                        res = subprocess.run(
+                            ["gio", "mount", "-d", target],
+                            capture_output=True,
+                            text=True,
+                            timeout=60.0
+                        )
+                        if res.returncode == 0:
+                            err_msg = ""
+                        elif not err_msg:
+                            err_msg = (res.stderr or res.stdout or "").strip()
+                    if not mount_path:
+                        _, resolved_mp = self._lookup_dev_and_mount_in_proc(target)
+                        mount_path = resolved_mp
+                    if not mount_path and "cancel" not in err_msg.lower() and "dismissed" not in err_msg.lower() and shutil.which("pkexec"):
+                        safe_name = re.sub(r'[^a-zA-Z0-9._-]', '_', Path(target).name) or "drive"
+                        fallback_mp = f"/mnt/{safe_name}"
+                        res = subprocess.run(
+                            ["pkexec", "sh", "-c", 'mkdir -p "$2" && mount "$1" "$2"', "--", target, fallback_mp],
+                            capture_output=True,
+                            text=True,
+                            timeout=60.0
+                        )
+                        if res.returncode == 0:
+                            mount_path = fallback_mp
+                            err_msg = ""
+                        elif not err_msg:
+                            err_msg = (res.stderr or res.stdout or "Mount failed").strip()
+
+                if mount_path and os.path.isdir(mount_path):
+                    self._last_drives_ts = 0.0
+                    self.sidebarUpdated.emit()
+                    self.toastMessage.emit(f"💽 Mounted {Path(mount_path).name or mount_path}")
+                    if open_after:
+                        self.driveMountedNavigate.emit(mount_path)
+                else:
+                    self.toastMessage.emit(f"⚠️ Mount failed: {err_msg or 'Could not determine mount point'}")
+            except Exception as e:
+                self.toastMessage.emit(f"⚠️ Mount failed: {e}")
+
+        QThreadPool.globalInstance().start(_mount_worker)
+
     @Slot(str)
     def unmountDrive(self, mount_or_dev: str):
-        if not mount_or_dev or mount_or_dev == "/":
+        if not mount_or_dev or mount_or_dev == "/" or mount_or_dev.startswith("unmounted://"):
             return
+
+        dev_path, mount_path = self._lookup_dev_and_mount_in_proc(mount_or_dev) if not sys.platform.startswith("win") else ("", mount_or_dev)
+        if mount_path and mount_path != "/":
+            cur_abs = os.path.abspath(str(self._current_path))
+            mp_abs = os.path.abspath(mount_path)
+            if cur_abs == mp_abs or cur_abs.startswith(mp_abs.rstrip(os.sep) + os.sep):
+                self.driveMountedNavigate.emit(str(Path.home()))
 
         def _unmount_worker():
             try:
-                if shutil.which("udisksctl"):
-                    res = subprocess.run(["udisksctl", "unmount", "-b", mount_or_dev], capture_output=True, text=True, timeout=5.0)
-                    if res.returncode != 0:
-                        res = subprocess.run(["gio", "mount", "-u", mount_or_dev], capture_output=True, text=True, timeout=5.0)
-                elif shutil.which("gio"):
-                    res = subprocess.run(["gio", "mount", "-u", mount_or_dev], capture_output=True, text=True, timeout=5.0)
+                if sys.platform.startswith("win"):
+                    drive_letter = mount_or_dev.rstrip(":\\/").upper()
+                    ps_cmd = f"(New-Object -ComObject Shell.Application).Namespace(17).ParseName('{drive_letter}:').InvokeVerb('Eject')"
+                    res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, timeout=15.0)
                 else:
-                    res = subprocess.run(["umount", mount_or_dev], capture_output=True, text=True, timeout=5.0)
+                    res = None
+                    if dev_path and shutil.which("udisksctl"):
+                        res = subprocess.run(["udisksctl", "unmount", "-b", dev_path], capture_output=True, text=True, timeout=15.0)
+                    if (res is None or res.returncode != 0) and shutil.which("gio"):
+                        gio_target = mount_path or dev_path or mount_or_dev
+                        res = subprocess.run(["gio", "mount", "-u", gio_target], capture_output=True, text=True, timeout=15.0)
+                    if (res is None or res.returncode != 0) and shutil.which("pkexec"):
+                        um_target = mount_path or dev_path or mount_or_dev
+                        res = subprocess.run(["pkexec", "umount", um_target], capture_output=True, text=True, timeout=30.0)
+                    elif res is None:
+                        um_target = mount_path or dev_path or mount_or_dev
+                        res = subprocess.run(["umount", um_target], capture_output=True, text=True, timeout=10.0)
 
                 if res.returncode == 0:
-                    self.toastMessage.emit(f"⏏ Safely unmounted {Path(mount_or_dev).name}")
+                    disp = Path(mount_path or dev_path or mount_or_dev).name or mount_or_dev
+                    self.toastMessage.emit(f"⏏ Safely unmounted {disp}")
                     self._last_drives_ts = 0.0
                     self.sidebarUpdated.emit()
                 else:
@@ -10397,11 +11625,80 @@ class FileManagerBackend(QObject):
         now = time.time()
         if self._cached_drives and (now - self._last_drives_ts) < 5.0:
             hidden = set(self.config_mgr.get("hidden_sidebar_paths", []))
-            return [d for d in self._cached_drives if d["path"] not in hidden]
+            return [d for d in self._cached_drives if d["path"] not in hidden and d.get("device", "") not in hidden]
 
         hidden = set(self.config_mgr.get("hidden_sidebar_paths", []))
         drives = []
+
+        if sys.platform.startswith("win"):
+            try:
+                import ctypes
+                bitmask = ctypes.windll.kernel32.GetLogicalDrives()
+                for i in range(26):
+                    if not (bitmask & (1 << i)):
+                        continue
+                    letter = chr(ord("A") + i)
+                    root = f"{letter}:\\"
+                    d_type = ctypes.windll.kernel32.GetDriveTypeW(root)
+                    if d_type not in (2, 3, 4, 5):
+                        continue
+                    label_buf = ctypes.create_unicode_buffer(261)
+                    ctypes.windll.kernel32.GetVolumeInformationW(root, label_buf, 261, None, None, None, None, 0)
+                    label = label_buf.value.strip()
+                    name = f"{label} ({letter}:)" if label else f"Local Disk ({letter}:)"
+                    usage_text = ""
+                    usage_ratio = 0.0
+                    try:
+                        usage = shutil.disk_usage(root)
+                        if usage.total > 0:
+                            usage_ratio = round(min(1.0, max(0.0, usage.used / usage.total)), 3)
+                            usage_text = f"{self._format_size(usage.used).replace(' ', '')}/{self._format_size(usage.total).replace(' ', '')}"
+                    except Exception:
+                        pass
+                    drives.append({
+                        "name": name,
+                        "path": root,
+                        "device": f"{letter}:",
+                        "mounted": True,
+                        "removable": (d_type == 2),
+                        "total": usage_text,
+                        "usage_text": usage_text,
+                        "usage_ratio": usage_ratio,
+                        "icon": "🔌" if d_type == 2 else ("🌐" if d_type == 4 else "💽")
+                    })
+                ps_q = (
+                    "Get-Partition | Where-Object { -not $_.DriveLetter -and $_.Size -gt 1073741824 -and $_.Type -eq 'Basic' } "
+                    "| Select-Object DiskNumber,PartitionNumber,Size | ConvertTo-Json -Compress"
+                )
+                res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_q], capture_output=True, text=True, timeout=3.0)
+                if res.returncode == 0 and res.stdout.strip():
+                    raw_j = json.loads(res.stdout.strip())
+                    if isinstance(raw_j, dict):
+                        raw_j = [raw_j]
+                    for part in raw_j:
+                        dn = part.get("DiskNumber")
+                        pn = part.get("PartitionNumber")
+                        sz = int(part.get("Size") or 0)
+                        sz_s = self._format_size(sz).replace(" ", "")
+                        drives.append({
+                            "name": f"Disk {dn} Part {pn}",
+                            "path": f"unmounted://win:{dn}:{pn}",
+                            "device": f"win:{dn}:{pn}",
+                            "mounted": False,
+                            "removable": False,
+                            "total": f"Unmounted • {sz_s}",
+                            "usage_text": f"Unmounted • {sz_s}",
+                            "usage_ratio": -1.0,
+                            "icon": "💽"
+                        })
+            except Exception:
+                pass
+            self._cached_drives = drives
+            self._last_drives_ts = now
+            return [d for d in drives if d["path"] not in hidden and d.get("device", "") not in hidden]
+
         seen_mounts = set()
+        mounted_dev_realpaths = {}
         ignored_fs = {
             "tmpfs", "devtmpfs", "squashfs", "overlay", "proc", "sysfs", "efivarfs",
             "securityfs", "cgroup", "cgroup2", "pstore", "bpf", "autofs", "ramfs",
@@ -10423,6 +11720,8 @@ class FileManagerBackend(QObject):
 
                         if fstype in ignored_fs:
                             continue
+                        if device.startswith("/dev/"):
+                            mounted_dev_realpaths[os.path.realpath(device)] = mount
                         is_valid_dev = (
                             device.startswith("/dev/")
                             or fstype in ("cifs", "smb3", "nfs", "nfs4", "sshfs", "fuse.sshfs", "fuse.rclone", "jmtpfs", "simple-mtpfs")
@@ -10457,6 +11756,9 @@ class FileManagerBackend(QObject):
                                 "name": name,
                                 "path": mount,
                                 "device": device,
+                                "fstype": fstype,
+                                "mounted": True,
+                                "removable": False,
                                 "total": usage_text,
                                 "usage_text": usage_text,
                                 "usage_ratio": usage_ratio,
@@ -10465,9 +11767,103 @@ class FileManagerBackend(QObject):
         except Exception:
             pass
 
+        # Discover unmounted partitions & USB drives via lsblk (and enrich mounted drives)
+        mountable_fs = {
+            "ntfs", "ntfs3", "vfat", "exfat", "ext2", "ext3", "ext4",
+            "btrfs", "xfs", "f2fs", "udf", "iso9660", "hfsplus", "apfs"
+        }
+        drives_by_dev = {
+            os.path.realpath(d["device"]): d
+            for d in drives
+            if d.get("device", "").startswith("/dev/")
+        }
+        if shutil.which("lsblk"):
+            try:
+                res = subprocess.run(
+                    ["lsblk", "-J", "-b", "-o", "NAME,KNAME,PATH,TYPE,FSTYPE,LABEL,PARTLABEL,SIZE,MOUNTPOINT,MOUNTPOINTS,RM,HOTPLUG,TRAN,MODEL,UUID"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.0
+                )
+                if res.returncode == 0 and res.stdout.strip():
+                    blk_data = json.loads(res.stdout)
+                    seen_unmounted = set()
+
+                    def _walk_blk(nodes: list, parent_rm: bool = False, parent_tran: str = "", parent_model: str = ""):
+                        for node in (nodes or []):
+                            n_type = str(node.get("type") or "").lower()
+                            n_rm = bool(node.get("rm") or node.get("hotplug") or parent_rm)
+                            n_tran = str(node.get("tran") or parent_tran or "").lower()
+                            n_model = str(node.get("model") or parent_model or "").strip()
+                            is_rem = bool(n_rm or n_tran == "usb")
+                            children = node.get("children") or []
+                            dev_path = str(node.get("path") or "")
+                            fstype = str(node.get("fstype") or "").lower()
+                            label = str(node.get("label") or "").strip()
+                            partlabel = str(node.get("partlabel") or "").strip()
+                            size_b = int(node.get("size") or 0) if node.get("size") is not None else 0
+
+                            if dev_path and fstype in mountable_fs:
+                                real_dev = os.path.realpath(dev_path)
+                                mp_single = str(node.get("mountpoint") or "").strip()
+                                mp_list = [str(m).strip() for m in (node.get("mountpoints") or []) if m]
+                                is_mounted = bool(mp_single or mp_list or (real_dev in mounted_dev_realpaths))
+
+                                if is_mounted:
+                                    existing_d = drives_by_dev.get(real_dev)
+                                    if existing_d is not None:
+                                        existing_d["removable"] = is_rem
+                                        existing_d["fstype"] = fstype
+                                        if label:
+                                            existing_d["label"] = label
+                                        if is_rem and existing_d.get("icon") != "🌐":
+                                            existing_d["icon"] = "🔌"
+                                elif real_dev not in seen_unmounted and not (n_type == "disk" and children):
+                                    # Hide internal EFI / MSR / tiny unnamed Windows recovery partitions
+                                    pl_low = partlabel.lower()
+                                    is_sys_clutter = (
+                                        not is_rem
+                                        and (
+                                            any(k in pl_low for k in ("efi", "microsoft reserved", "recovery", "bios boot"))
+                                            or (size_b < int(1.5 * 1024**3) and fstype in ("vfat", "ntfs") and not label)
+                                        )
+                                    )
+                                    if not is_sys_clutter:
+                                        seen_unmounted.add(real_dev)
+                                        size_s = self._format_size(size_b).replace(" ", "") if size_b > 0 else ""
+                                        if label:
+                                            disp_name = label
+                                        elif partlabel and pl_low != "basic data partition":
+                                            disp_name = partlabel
+                                        elif n_type == "disk" and n_model:
+                                            disp_name = n_model
+                                        else:
+                                            disp_name = f"{size_s} {fstype.upper()}".strip() if size_s else Path(dev_path).name
+                                        u_text = f"Unmounted • {size_s}" if size_s else "Unmounted"
+                                        drives.append({
+                                            "name": disp_name,
+                                            "path": f"unmounted://{dev_path}",
+                                            "device": dev_path,
+                                            "fstype": fstype,
+                                            "label": label,
+                                            "mounted": False,
+                                            "removable": is_rem,
+                                            "total": u_text,
+                                            "usage_text": u_text,
+                                            "usage_ratio": -1.0,
+                                            "icon": "🔌" if is_rem else "💽"
+                                        })
+
+                            if children:
+                                _walk_blk(children, n_rm, n_tran, n_model)
+
+                    _walk_blk(blk_data.get("blockdevices") or [])
+            except Exception:
+                pass
+
         self._cached_drives = drives
         self._last_drives_ts = now
-        return [d for d in drives if d["path"] not in hidden]
+        return [d for d in drives if d["path"] not in hidden and d.get("device", "") not in hidden]
 
     def _load_disk_usage_cache(self) -> dict:
         if hasattr(self, "_disk_usage_cache_file") and self._disk_usage_cache_file.exists():
@@ -10498,8 +11894,10 @@ class FileManagerBackend(QObject):
             drives_snapshot = list(self._cached_drives) if self._cached_drives else []
 
             for d in drives_snapshot:
+                if not d.get("mounted", True):
+                    continue
                 mount = d.get("path", "")
-                if not mount or not os.path.isdir(mount):
+                if not mount or mount.startswith("unmounted://") or not os.path.isdir(mount):
                     continue
                 rec = self._disk_usage_state.get(mount, {})
                 last_sys_sync = float(rec.get("last_sys_sync", 0.0) or 0.0)

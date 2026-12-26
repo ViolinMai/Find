@@ -15,6 +15,7 @@ StyledMenu {
     property string airingLinkedPath: ""
 
     signal requestAiringLinkModal(string airingId, string airingTitle)
+    signal requestSyncplayPicker(string workPath, string workTitle)
 
     function popupSafe(anchorItem, mouseX, mouseY) {
         if (anchorItem && mouseX !== undefined && mouseY !== undefined) {
@@ -34,6 +35,21 @@ StyledMenu {
                 backend.resumeMediaFolder(root.targetPath)
             } else {
                 backend.openEntry(root.targetPath)
+            }
+        }
+    }
+
+    StyledMenuItem {
+        visible: !root.isAiringItem && root.targetPath !== ""
+        iconGlyph: "🔄"
+        text: root.isDir ? "Watch in Syncplay (Choose Episode)..." : "Play in Syncplay"
+        font.bold: true
+        onTriggered: {
+            if (!backend) return
+            if (root.isDir) {
+                root.requestSyncplayPicker(root.targetPath, root.targetName)
+            } else {
+                backend.launchInSyncplay(root.targetPath, -1)
             }
         }
     }
@@ -158,6 +174,22 @@ StyledMenu {
         iconGlyph: "👁️"
         text: "Hide from Hub (Until Watched)"
         onTriggered: if (backend) backend.hideFromMediaHub(root.targetPath)
+    }
+
+    StyledMenuItem {
+        visible: root.isAiringItem && root.airingLinkedPath !== ""
+        iconGlyph: "🧹"
+        text: "Clear Linked Work Cache & Refresh"
+        isDanger: true
+        onTriggered: if (backend) backend.clearMediaEntryCache(root.airingLinkedPath)
+    }
+
+    StyledMenuItem {
+        visible: !root.isAiringItem && root.targetPath !== ""
+        iconGlyph: "🧹"
+        text: root.isDir ? "Clear Local Cache (Show & Posters)" : "Clear Local Cache & Refresh"
+        isDanger: true
+        onTriggered: if (backend) backend.clearMediaEntryCache(root.targetPath)
     }
 
     MenuSeparator {

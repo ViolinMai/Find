@@ -15,7 +15,16 @@ Rectangle {
     property var scrollMemoryMap: ({})
     property string activeTrackedDir: ""
     property bool isRestoringScroll: false
-    readonly property bool hasOpenModal: permDeleteDialog.visible || airingLinkDialog.visible || desktopMakerModal.visible || propertiesModal.visible || batchRenameModal.visible || dolphinMenu.visible || dolphinMenu.hasDialogOpen || backgroundMenu.visible
+    readonly property bool hasOpenModal: permDeleteDialog.visible || airingLinkDialog.visible || desktopMakerModal.visible || propertiesModal.visible || batchRenameModal.visible || syncplayPickerModal.visible || dolphinMenu.visible || dolphinMenu.hasDialogOpen || backgroundMenu.visible
+    property int pendingScrollRow: -1
+    property int pendingScrollRetries: 0
+
+    function openSyncplayForFolder(dirPath) {
+        if (!dirPath) return
+        var parts = String(dirPath).replace(/\/+$/, "").split("/")
+        var title = parts.length > 0 ? parts[parts.length - 1] : "Work"
+        syncplayPickerModal.openForWork(dirPath, title)
+    }
 
     function saveScrollForCurrentDir() {
         if (!backend || isRestoringScroll || !activeTrackedDir || activeTrackedDir === "mediahub://") return
@@ -36,6 +45,15 @@ Rectangle {
 
     function restoreScrollForDir(dirPath) {
         if (!backend || !dirPath || dirPath === "mediahub://") return
+        if (backend.hasPendingScrollTarget || root.pendingScrollRow >= 0) {
+            var pRow = backend.consumePendingScrollRow()
+            if (pRow >= 0) {
+                root.smartScrollToRow(pRow, true)
+            } else if (root.pendingScrollRow >= 0) {
+                root.smartScrollToRow(root.pendingScrollRow, true)
+            }
+            return
+        }
         var mem = scrollMemoryMap[dirPath]
         var isGrid = backend.viewMode === "grid"
         var av = isGrid ? fileGridView : fileListView
@@ -92,19 +110,66 @@ Rectangle {
         return fileGridView.actualCols > 0 ? fileGridView.actualCols : 1
     }
 
+    Timer {
+        id: pendingScrollRetryTimer
+        interval: 45
+        repeat: false
+        onTriggered: {
+            if (root.pendingScrollRow >= 0 && root.pendingScrollRetries < 8) {
+                root.pendingScrollRetries += 1
+                root.smartScrollToRow(root.pendingScrollRow, true)
+            } else {
+                root.pendingScrollRow = -1
+                root.pendingScrollRetries = 0
+            }
+        }
+    }
+
+    function smartScrollToRow(rowIdx, centerInView) {
+        if (!backend || rowIdx < 0) return
+        var isGrid = backend.viewMode === "grid"
+        var av = isGrid ? fileGridView : fileListView
+        var scroller = isGrid ? gridSmoothScroller : listSmoothScroller
+        if (!av || av.count <= rowIdx || av.height <= 10) {
+            root.pendingScrollRow = rowIdx
+            pendingScrollRetryTimer.restart()
+            return
+        }
+        root.pendingScrollRow = -1
+        root.pendingScrollRetries = 0
+        if (scroller) scroller.stopScroll()
+
+        av.currentIndex = rowIdx
+        var itemH = isGrid ? Math.max(1, fileGridView.cellHeight) : Math.max(1, fileListView.uniformRowHeight)
+        var itemY = isGrid
+                    ? Math.floor(rowIdx / Math.max(1, fileGridView.actualCols)) * itemH
+                    : rowIdx * itemH
+        var curY = Math.max(0, av.contentY)
+        var viewH = av.height
+
+        var comfortablyVisible = (itemY >= curY + 12) && ((itemY + itemH) <= (curY + viewH - 12))
+        if (!comfortablyVisible) {
+            var mode = centerInView ? ListView.Center : ListView.Contain
+            var gMode = centerInView ? GridView.Center : GridView.Contain
+            if (isGrid) {
+                fileGridView.positionViewAtIndex(rowIdx, gMode)
+            } else {
+                fileListView.positionViewAtIndex(rowIdx, mode)
+            }
+            var maxY = Math.max(0, av.contentHeight - viewH)
+            if (av.contentY > maxY) av.contentY = maxY
+            if (av.contentY < 0) av.contentY = 0
+        }
+    }
+
     function syncViewScrollToSelection(centerInView) {
         if (!backend) return
         var rowIdx = backend.getSelectedRowIndex()
-        if (rowIdx < 0) return
-        var mode = centerInView ? ListView.Center : ListView.Contain
-        var gMode = centerInView ? GridView.Center : GridView.Contain
-        if (backend.viewMode === "details") {
-            fileListView.currentIndex = rowIdx
-            fileListView.positionViewAtIndex(rowIdx, mode)
-        } else {
-            fileGridView.currentIndex = rowIdx
-            fileGridView.positionViewAtIndex(rowIdx, gMode)
+        if (rowIdx < 0) {
+            rowIdx = backend.consumePendingScrollRow()
         }
+        if (rowIdx < 0) return
+        root.smartScrollToRow(rowIdx, centerInView)
     }
 
     Connections {
@@ -119,6 +184,19 @@ Rectangle {
         }
         function onScrollToSelectionRequested() {
             root.syncViewScrollToSelection(true)
+        }
+        function onScrollToRowRequested(rowIdx, isPulse) {
+            root.pendingScrollRetries = 0
+            Qt.callLater(function() { root.smartScrollToRow(rowIdx, true) })
+        }
+    }
+
+    Component.onCompleted: {
+        if (backend && backend.hasPendingScrollTarget) {
+            var r = backend.consumePendingScrollRow()
+            if (r >= 0) {
+                root.smartScrollToRow(r, true)
+            }
         }
     }
 
@@ -146,6 +224,11 @@ Rectangle {
 
     PropertiesDialog {
         id: propertiesModal
+    }
+
+    SyncplayPickerDialog {
+        id: syncplayPickerModal
+        useMediaHubTheme: false
     }
 
     function openPropertiesForSelected() {
@@ -485,6 +568,9 @@ Rectangle {
                 batchRenameModal.openForPaths(backend.selectedPaths)
             }
         }
+        onRequestSyncplayPicker: function(workPath, workTitle) {
+            syncplayPickerModal.openForWork(workPath, workTitle)
+        }
     }
 
     StyledMenu {
@@ -529,7 +615,7 @@ Rectangle {
             iconGlyph: "🔤"
             text: "Install All Fonts in Folder"
             font.bold: true
-            onTriggered: if (backend) backend.installFontsToSystem(backend.currentPath, "")
+            onTriggered: if (backend) backend.prepareFontInstall(backend.currentPath, "")
         }
         StyledMenuItem {
             iconGlyph: "⭐"
@@ -733,130 +819,288 @@ Rectangle {
         spacing: 0
 
         Rectangle {
+            id: searchPanelContainer
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: backend && backend.searchResults ? backend.searchResults.length > 0 : false
+            visible: backend ? (backend.isSearchVisible && (backend.searchQuery.trim() !== "" || (backend.searchResults && backend.searchResults.length > 0))) : false
             color: Theme.bgBase
 
-            ListView {
-                id: searchListView
+            ColumnLayout {
                 anchors.fill: parent
-                model: backend ? backend.searchResults : []
-                clip: true
-                spacing: 2
+                spacing: 0
 
-                delegate: Rectangle {
-                    id: sRow
-                    width: ListView.view.width - 12
-                    x: 6
-                    height: Math.round(40 * Theme.scaleFactor)
-                    radius: Theme.radiusMedium
-                    readonly property bool isSel: (backend && backend.selectedItem && backend.selectedItem.path === modelData.path) ? true : false
-                    color: isSel ? Theme.bgSelected : (sHover.containsMouse ? Theme.bgHover : "transparent")
-                    border.color: isSel ? Theme.accent : "transparent"
-                    border.width: isSel ? 1 : 0
+                // Search Results Header Bar
+                Rectangle {
+                    Layout.fillWidth: true
+                    height: Math.round(38 * Theme.scaleFactor)
+                    color: Theme.bgSurface
 
                     RowLayout {
                         anchors.fill: parent
                         anchors.leftMargin: 12
-                        anchors.rightMargin: 12
-                        spacing: 12
+                        anchors.rightMargin: 10
+                        spacing: 8
 
-                        Item {
-                            implicitWidth: Math.round(26 * Theme.scaleFactor)
-                            implicitHeight: Math.round(26 * Theme.scaleFactor)
-
-                            Image {
-                                id: sThumbImg
-                                anchors.fill: parent
-                                visible: !modelData.is_dir && ((modelData.thumb && modelData.thumb !== "") || (modelData.icon && (modelData.icon.indexOf("/") !== -1 || modelData.icon.indexOf(".") !== -1)))
-                                source: visible ? ((modelData.thumb && modelData.thumb !== "") ? ("file://" + modelData.thumb) : ("file://" + modelData.icon)) : ""
-                                fillMode: Image.PreserveAspectFit
-                                sourceSize.width: Math.round(width * Screen.devicePixelRatio * 1.5)
-                                sourceSize.height: Math.round(height * Screen.devicePixelRatio * 1.5)
-                                smooth: true
-                                mipmap: true
+                        Text {
+                            Layout.fillWidth: true
+                            text: {
+                                if (!backend) return "Search Results"
+                                var cnt = backend.searchResults ? backend.searchResults.length : 0
+                                var selCnt = backend.selectedPaths ? backend.selectedPaths.length : 0
+                                var selTxt = selCnt > 1 ? ("  •  " + selCnt + " selected") : ""
+                                return "🔍 Search Results (" + cnt + ") for \"" + backend.searchQuery + "\"" + selTxt
                             }
-
-                            Text {
-                                anchors.centerIn: parent
-                                visible: !sThumbImg.visible
-                                text: modelData.icon ? modelData.icon : (modelData.is_dir ? "📁" : "📄")
-                                font.pixelSize: Theme.fontSizeIcon
-                            }
+                            color: Theme.textPrimary
+                            font.pixelSize: Theme.fontSizeSmall
+                            font.bold: true
+                            elide: Text.ElideRight
                         }
 
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            spacing: 1
-                            Text {
-                                text: modelData.name
-                                color: Theme.textPrimary
-                                font.pixelSize: Theme.fontSizeNormal
-                                font.bold: true
-                                horizontalAlignment: Text.AlignLeft
-                                elide: Text.ElideRight
-                                Layout.fillWidth: true
+                        Rectangle {
+                            implicitWidth: hideSrchRow.implicitWidth + 14
+                            implicitHeight: Math.round(24 * Theme.scaleFactor)
+                            radius: Theme.radiusSmall
+                            color: hideSrchMouse.containsMouse ? Theme.bgHover : Theme.bgCard
+                            border.color: Theme.borderDim
+                            border.width: 1
+
+                            RowLayout {
+                                id: hideSrchRow
+                                anchors.centerIn: parent
+                                spacing: 4
+                                Text {
+                                    text: "← Hide (Keep Results)"
+                                    color: Theme.textSecondary
+                                    font.pixelSize: Math.round(9 * Theme.scaleFactor)
+                                    font.bold: true
+                                }
                             }
-                            Text {
-                                text: modelData.path
-                                color: Theme.textTertiary
-                                font.pixelSize: Theme.fontSizeSmall
-                                horizontalAlignment: Text.AlignLeft
-                                elide: Text.ElideMiddle
-                                Layout.fillWidth: true
+                            MouseArea {
+                                id: hideSrchMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (backend) backend.hideSearchOverlay()
                             }
                         }
 
                         Rectangle {
-                            visible: modelData.is_dir
-                            implicitWidth: dirBadge.implicitWidth + 10
-                            implicitHeight: Math.round(18 * Theme.scaleFactor)
+                            implicitWidth: clearSrchRow.implicitWidth + 14
+                            implicitHeight: Math.round(24 * Theme.scaleFactor)
                             radius: Theme.radiusSmall
-                            color: Theme.bgCard
-                            border.color: Theme.borderDim
-                            Text {
-                                id: dirBadge
-                                anchors.centerIn: parent
-                                text: "Folder"
-                                color: Theme.textSecondary
-                                font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
-                                font.bold: true
-                            }
-                        }
+                            color: clearSrchMouse.containsMouse ? "#35f87171" : Theme.bgCard
+                            border.color: "#55f87171"
+                            border.width: 1
 
-                        Text {
-                            visible: !modelData.is_dir && modelData.size !== undefined && modelData.size !== ""
-                            text: modelData.size || ""
-                            color: Theme.textSecondary
-                            font.pixelSize: Theme.fontSizeSmall
+                            RowLayout {
+                                id: clearSrchRow
+                                anchors.centerIn: parent
+                                spacing: 4
+                                Text {
+                                    text: "✕ Clear"
+                                    color: Theme.textDanger
+                                    font.pixelSize: Math.round(9 * Theme.scaleFactor)
+                                    font.bold: true
+                                }
+                            }
+                            MouseArea {
+                                id: clearSrchMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: if (backend) backend.clearSearch()
+                            }
                         }
                     }
 
-                    MouseArea {
-                        id: sHover
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 1
+                        color: Theme.borderDim
+                    }
+                }
+
+                Item {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+
+                    Text {
+                        anchors.centerIn: parent
+                        visible: !backend || !backend.searchResults || backend.searchResults.length === 0
+                        text: "No matching items found"
+                        color: Theme.textTertiary
+                        font.pixelSize: Theme.fontSizeMedium
+                        font.bold: true
+                    }
+
+                    ListView {
+                        id: searchListView
                         anchors.fill: parent
-                        hoverEnabled: true
-                        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
-                        onClicked: function(mouse) {
-                            if (!backend) return
-                            if (mouse.button === Qt.MiddleButton && modelData.is_dir) {
-                                backend.addTab(modelData.path)
-                                return
+                        visible: backend && backend.searchResults ? backend.searchResults.length > 0 : false
+                        model: backend ? backend.searchResults : []
+                        clip: true
+                        spacing: 2
+                        focus: true
+
+                        SmoothScroll { target: searchListView; orientation: Qt.Vertical }
+                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                        delegate: Rectangle {
+                            id: sRow
+                            width: ListView.view.width - 12
+                            x: 6
+                            height: Math.round(42 * Theme.scaleFactor)
+                            radius: Theme.radiusMedium
+                            readonly property bool isSel: {
+                                if (!backend || !modelData.path) return false
+                                var sList = backend.selectedPaths
+                                if (sList && sList.indexOf(modelData.path) !== -1) return true
+                                return (backend.selectedItem && backend.selectedItem.path === modelData.path) ? true : false
                             }
-                            backend.selectItem(modelData.path, modelData.name, modelData.is_dir, modelData.size || "", "", modelData.type || "")
-                            if (mouse.button === Qt.RightButton) {
-                                dolphinMenu.targetPath = modelData.path
-                                dolphinMenu.targetName = modelData.name
-                                dolphinMenu.showPath = ""
-                                dolphinMenu.isDir = modelData.is_dir
-                                dolphinMenu.isAiringItem = false
-                                dolphinMenu.popupSafe(sRow, mouse.x, mouse.y)
+                            color: isSel ? Theme.bgSelected : (sHover.containsMouse ? Theme.bgHover : "transparent")
+                            border.color: isSel ? Theme.accent : "transparent"
+                            border.width: isSel ? 1 : 0
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: 12
+                                anchors.rightMargin: 12
+                                spacing: 12
+
+                                Item {
+                                    implicitWidth: Math.round(26 * Theme.scaleFactor)
+                                    implicitHeight: Math.round(26 * Theme.scaleFactor)
+
+                                    Image {
+                                        id: sThumbImg
+                                        anchors.fill: parent
+                                        visible: !modelData.is_dir && ((modelData.thumb && modelData.thumb !== "") || (modelData.icon && (modelData.icon.indexOf("/") !== -1 || modelData.icon.indexOf(".") !== -1)))
+                                        source: visible ? ((modelData.thumb && modelData.thumb !== "") ? ("file://" + modelData.thumb) : ("file://" + modelData.icon)) : ""
+                                        fillMode: Image.PreserveAspectFit
+                                        sourceSize.width: Math.round(width * Screen.devicePixelRatio * 1.5)
+                                        sourceSize.height: Math.round(height * Screen.devicePixelRatio * 1.5)
+                                        smooth: true
+                                        mipmap: true
+                                    }
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        visible: !sThumbImg.visible
+                                        text: modelData.icon ? modelData.icon : (modelData.is_dir ? "📁" : "📄")
+                                        font.pixelSize: Theme.fontSizeIcon
+                                    }
+                                }
+
+                                ColumnLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 1
+                                    Text {
+                                        text: modelData.name
+                                        color: Theme.textPrimary
+                                        font.pixelSize: Theme.fontSizeNormal
+                                        font.bold: true
+                                        horizontalAlignment: Text.AlignLeft
+                                        elide: Text.ElideRight
+                                        Layout.fillWidth: true
+                                    }
+                                    Text {
+                                        text: modelData.path
+                                        color: Theme.textTertiary
+                                        font.pixelSize: Theme.fontSizeSmall
+                                        horizontalAlignment: Text.AlignLeft
+                                        elide: Text.ElideMiddle
+                                        Layout.fillWidth: true
+                                    }
+                                }
+
+                                Rectangle {
+                                    visible: modelData.is_dir
+                                    implicitWidth: dirBadge.implicitWidth + 10
+                                    implicitHeight: Math.round(18 * Theme.scaleFactor)
+                                    radius: Theme.radiusSmall
+                                    color: Theme.bgCard
+                                    border.color: Theme.borderDim
+                                    Text {
+                                        id: dirBadge
+                                        anchors.centerIn: parent
+                                        text: "Folder"
+                                        color: Theme.textSecondary
+                                        font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
+                                        font.bold: true
+                                    }
+                                }
+
+                                Text {
+                                    visible: !modelData.is_dir && modelData.size !== undefined && modelData.size !== ""
+                                    text: modelData.size || ""
+                                    color: Theme.textSecondary
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
                             }
-                        }
-                        onDoubleClicked: function(mouse) {
-                            if (mouse.button === Qt.LeftButton && backend) {
-                                backend.openEntry(modelData.path)
+
+                            MouseArea {
+                                id: sHover
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                preventStealing: true
+                                acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+                                property point pressPos: Qt.point(0, 0)
+                                property bool isDragging: false
+
+                                onPressed: function(mouse) {
+                                    searchListView.forceActiveFocus()
+                                    pressPos = Qt.point(mouse.x, mouse.y)
+                                    isDragging = false
+                                    if (!backend) return
+                                    var swapped = backend.swapMouseButtons
+                                    var isPrimary = swapped ? (mouse.button === Qt.RightButton) : (mouse.button === Qt.LeftButton)
+                                    if (isPrimary && mouse.modifiers === Qt.NoModifier && !sRow.isSel) {
+                                        backend.selectSearchItem(modelData.path, modelData.name, modelData.is_dir, modelData.size || "", modelData.modified || "", modelData.type || "", 0)
+                                    }
+                                }
+
+                                onPositionChanged: function(mouse) {
+                                    if (!backend || isDragging || !(mouse.buttons & Qt.LeftButton)) return
+                                    var dx = Math.abs(mouse.x - pressPos.x)
+                                    var dy = Math.abs(mouse.y - pressPos.y)
+                                    if (dx > 8 || dy > 8) {
+                                        isDragging = true
+                                        backend.startSystemDrag(modelData.path, modelData.name, modelData.icon || "📄")
+                                    }
+                                }
+
+                                onClicked: function(mouse) {
+                                    if (!backend || isDragging) return
+                                    var swapped = backend.swapMouseButtons
+                                    var isSecondary = swapped ? (mouse.button === Qt.LeftButton) : (mouse.button === Qt.RightButton)
+                                    if (mouse.button === Qt.MiddleButton && modelData.is_dir) {
+                                        backend.addTab(modelData.path)
+                                        return
+                                    }
+                                    if (isSecondary) {
+                                        if (!sRow.isSel) {
+                                            backend.selectSearchItem(modelData.path, modelData.name, modelData.is_dir, modelData.size || "", modelData.modified || "", modelData.type || "", 0)
+                                        }
+                                        dolphinMenu.targetPath = modelData.path
+                                        dolphinMenu.targetName = modelData.name
+                                        dolphinMenu.showPath = ""
+                                        dolphinMenu.isDir = modelData.is_dir
+                                        dolphinMenu.isSearchResult = true
+                                        dolphinMenu.isAiringItem = false
+                                        dolphinMenu.airingId = ""
+                                        dolphinMenu.airingLinkedPath = ""
+                                        dolphinMenu.popupSafe(sRow, mouse.x, mouse.y)
+                                    } else {
+                                        backend.selectSearchItem(modelData.path, modelData.name, modelData.is_dir, modelData.size || "", modelData.modified || "", modelData.type || "", mouse.modifiers)
+                                    }
+                                }
+
+                                onDoubleClicked: function(mouse) {
+                                    if (mouse.button === Qt.LeftButton && backend) {
+                                        backend.openEntry(modelData.path)
+                                    }
+                                }
                             }
                         }
                     }
@@ -867,7 +1111,7 @@ Rectangle {
         Item {
             Layout.fillWidth: true
             Layout.fillHeight: true
-            visible: backend && backend.searchResults ? backend.searchResults.length === 0 : true
+            visible: !searchPanelContainer.visible
 
             ColumnLayout {
                 anchors.fill: parent
@@ -1457,6 +1701,7 @@ Rectangle {
                                                         dolphinMenu.targetName = model.name || ""
                                                         dolphinMenu.showPath = model.show_path || ""
                                                         dolphinMenu.isDir = Boolean(model.is_dir)
+                                                        dolphinMenu.isSearchResult = false
                                                         dolphinMenu.isAiringItem = Boolean(model.is_airing_card)
                                                         dolphinMenu.airingId = model.airing_id || ""
                                                         dolphinMenu.airingLinkedPath = model.linked_path || ""
@@ -2358,6 +2603,7 @@ Rectangle {
                                                 dolphinMenu.targetName = model.name
                                                 dolphinMenu.showPath = ""
                                                 dolphinMenu.isDir = model.is_dir
+                                                dolphinMenu.isSearchResult = false
                                                 dolphinMenu.isAiringItem = false
                                                 dolphinMenu.airingId = ""
                                                 dolphinMenu.airingLinkedPath = ""
@@ -2789,6 +3035,7 @@ Rectangle {
                                                 dolphinMenu.targetName = model.name
                                                 dolphinMenu.showPath = ""
                                                 dolphinMenu.isDir = model.is_dir
+                                                dolphinMenu.isSearchResult = false
                                                 dolphinMenu.isAiringItem = false
                                                 dolphinMenu.airingId = ""
                                                 dolphinMenu.airingLinkedPath = ""

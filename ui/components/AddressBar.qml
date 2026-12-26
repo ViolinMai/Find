@@ -9,7 +9,8 @@ RowLayout {
 
     property var appWindow: null
     property bool isEditingPath: false
-    property bool isSearchActive: false
+    readonly property bool isSearchActive: backend ? backend.isSearchVisible : false
+    property bool _syncingSearchText: false
 
     // Strict Priority Visibility Thresholds (Least Important hides first -> Most Important hides last):
     // Priority Order: 1. Path (Always) > 2. Search > 3. Settings > 4. Refresh > 5. New > 6. Toggle Columns (Sidebar/Preview)
@@ -30,12 +31,37 @@ RowLayout {
         pathInput.selectAll()
     }
 
+    function syncSearchTextFromBackend() {
+        if (!backend) return
+        if (searchInput.text !== backend.searchQuery) {
+            root._syncingSearchText = true
+            searchInput.text = backend.searchQuery
+            root._syncingSearchText = false
+        }
+    }
+
     function toggleSearch() {
-        root.isSearchActive = !root.isSearchActive
-        if (root.isSearchActive) {
-            searchInput.forceActiveFocus()
+        if (!backend) return
+        if (backend.isSearchVisible) {
+            backend.hideSearchOverlay()
         } else {
-            backend.searchFast("")
+            backend.showSearchOverlay()
+            root.syncSearchTextFromBackend()
+            searchInput.forceActiveFocus()
+            searchInput.selectAll()
+        }
+    }
+
+    Connections {
+        target: backend
+        function onSearchStateChanged() {
+            if (backend && backend.isSearchVisible) {
+                root.syncSearchTextFromBackend()
+            } else if (backend && !backend.hasSavedSearch && searchInput.text !== "") {
+                root._syncingSearchText = true
+                searchInput.text = ""
+                root._syncingSearchText = false
+            }
         }
     }
 
@@ -281,12 +307,42 @@ RowLayout {
                 clip: true
 
                 Keys.onEscapePressed: {
-                    root.isSearchActive = false
-                    backend.searchFast("")
+                    if (backend) backend.hideSearchOverlay()
                 }
 
                 onTextChanged: {
-                    backend.searchFast(text)
+                    if (root._syncingSearchText || !backend) return
+                    if (text !== backend.searchQuery) {
+                        backend.searchFast(text)
+                    }
+                }
+            }
+
+            // Clear Search (X) button inside search input bar
+            Rectangle {
+                visible: root.isSearchActive && searchInput.text !== ""
+                Layout.alignment: Qt.AlignVCenter
+                width: Math.round(20 * Theme.scaleFactor)
+                height: Math.round(20 * Theme.scaleFactor)
+                radius: width / 2
+                color: clrSearchMouse.containsMouse ? "#35f87171" : "transparent"
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "✕"
+                    color: clrSearchMouse.containsMouse ? Theme.textDanger : Theme.textSecondary
+                    font.pixelSize: Math.round(10 * Theme.scaleFactor)
+                    font.bold: true
+                }
+
+                MouseArea {
+                    id: clrSearchMouse
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: {
+                        if (backend) backend.clearSearch()
+                    }
                 }
             }
 
@@ -637,9 +693,79 @@ RowLayout {
         spacing: 3
         Layout.alignment: Qt.AlignVCenter
 
+        // Restore RAM-saved search pill (when user navigated into a folder from search)
+        Rectangle {
+            id: restoreSearchPill
+            visible: backend ? (!backend.isSearchVisible && backend.hasSavedSearch) : false
+            implicitHeight: Math.round(28 * Theme.scaleFactor)
+            implicitWidth: Math.min(Math.round(170 * Theme.scaleFactor), restoreSearchRow.implicitWidth + 14)
+            radius: Theme.radiusMedium
+            color: restSearchMouse.containsMouse ? "#300078d4" : Theme.bgCard
+            border.color: Theme.accent
+            border.width: 1
+            Layout.alignment: Qt.AlignVCenter
+
+            RowLayout {
+                id: restoreSearchRow
+                anchors.centerIn: parent
+                spacing: 4
+
+                Text {
+                    text: {
+                        if (!backend) return "Search"
+                        var q = backend.searchQuery.trim()
+                        var shortQ = q.length > 10 ? (q.substring(0, 9) + "…") : q
+                        var cnt = backend.searchResults ? backend.searchResults.length : 0
+                        return "🔍 \"" + shortQ + "\" (" + cnt + ")"
+                    }
+                    color: Theme.textPrimary
+                    font.pixelSize: Math.round(9.5 * Theme.scaleFactor)
+                    font.bold: true
+                }
+
+                Rectangle {
+                    width: Math.round(16 * Theme.scaleFactor)
+                    height: Math.round(16 * Theme.scaleFactor)
+                    radius: width / 2
+                    color: dismissSearchMouse.containsMouse ? "#40f87171" : "transparent"
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: "✕"
+                        color: dismissSearchMouse.containsMouse ? Theme.textDanger : Theme.textSecondary
+                        font.pixelSize: Math.round(8.5 * Theme.scaleFactor)
+                        font.bold: true
+                    }
+
+                    MouseArea {
+                        id: dismissSearchMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: function(mouse) {
+                            mouse.accepted = true
+                            if (backend) backend.clearSearch()
+                        }
+                    }
+                }
+            }
+
+            ToolTip.visible: restSearchMouse.containsMouse
+            ToolTip.text: "Return to saved search results"
+
+            MouseArea {
+                id: restSearchMouse
+                anchors.fill: parent
+                anchors.rightMargin: Math.round(20 * Theme.scaleFactor)
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: if (backend) backend.showSearchOverlay()
+            }
+        }
+
         ToolBtn {
             visible: root.showSearchBtn
-            iconText: root.isSearchActive ? "✕" : "🔍"
+            iconText: root.isSearchActive ? "←" : "🔍"
             onClicked: root.toggleSearch()
         }
 
@@ -880,6 +1006,48 @@ RowLayout {
                 hoverEnabled: true
                 cursorShape: Qt.PointingHandCursor
                 onClicked: if (backend) backend.resumeMediaFolder(backend.currentPath)
+            }
+        }
+
+        // Direct Syncplay Button inside Series/Anime Folder
+        Rectangle {
+            id: syncplayBarBtn
+            visible: backend ? (backend.isMediaLibraryView && !backend.isMovieFolderView) : false
+            implicitHeight: Math.round(28 * Theme.scaleFactor)
+            implicitWidth: syncplayBarRow.implicitWidth + 12
+            radius: Theme.radiusMedium
+            color: syncplayBarMouse.containsMouse ? "#350078d4" : Theme.bgCard
+            border.color: Theme.accent
+            border.width: 1
+            Layout.alignment: Qt.AlignVCenter
+
+            RowLayout {
+                id: syncplayBarRow
+                anchors.centerIn: parent
+                spacing: 4
+                Text { text: "🔄"; font.pixelSize: Theme.fontSizeSmall }
+                Text {
+                    visible: !root.isCompactBar
+                    text: "Syncplay"
+                    color: Theme.textPrimary
+                    font.pixelSize: Theme.fontSizeSmall
+                    font.bold: true
+                }
+            }
+
+            ToolTip.visible: syncplayBarMouse.containsMouse
+            ToolTip.text: "Watch this work in Syncplay (auto HDR & stored config)"
+
+            MouseArea {
+                id: syncplayBarMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: {
+                    if (root.appWindow && backend) {
+                        root.appWindow.openSyncplayPicker(backend.currentPath)
+                    }
+                }
             }
         }
 

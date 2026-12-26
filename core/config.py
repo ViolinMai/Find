@@ -16,8 +16,9 @@ class ConfigManager:
         "grid_columns": 0,
         "grid_style": "floating",
         "sidebar_mode": "auto",
-        "sort_by": "name",
-        "sort_ascending": True,
+        "sort_by": "modified",
+        "sort_ascending": False,
+        "default_sort_migrated_v2": True,
         "max_cache_mb": 500,
         "scale_factor": 1.35,
         "scroll_speed_multiplier": 1.25,
@@ -92,7 +93,9 @@ class ConfigManager:
         "mpv_both_config": (
             "vo=gpu-next\n"
             "gpu-api=vulkan\n"
-            "hwdec=auto-safe\n"
+            "hwdec=nvdec-copy\n"
+            "vd-lavc-threads=4\n"
+            "swapchain-depth=2\n"
             "gpu-shader-cache-dir={shader_cache}\n"
             "volume-max=150\n"
             "profile=gpu-hq\n"
@@ -100,6 +103,9 @@ class ConfigManager:
             "cscale=ewa_lanczossharp\n"
             "sharpen=0.0\n"
             "cache=yes\n"
+            "demuxer-max-bytes=150MiB\n"
+            "demuxer-max-back-bytes=50MiB\n"
+            "demuxer-readahead-secs=20\n"
             "osc=no\n"
             "osd-bar=no\n"
             "input-default-bindings=yes\n"
@@ -128,9 +134,8 @@ class ConfigManager:
             "target-colorspace-hint=no"
         ),
         "mpv_hdr_config": (
-            'profile-cond=p["video-params/gamma"] == "pq" or p["video-params/gamma"] == "hlg"\n'
             "gpu-api=vulkan\n"
-            "hwdec=auto-safe\n"
+            "hwdec=nvdec-copy\n"
             "hr-seek=no\n"
             "dither-depth=10\n"
             "dither=fruit\n"
@@ -205,6 +210,48 @@ class ConfigManager:
         self.config_dir.mkdir(parents=True, exist_ok=True)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._config = self._load()
+        if not self._config.get("default_sort_migrated_v2", False):
+            if self._config.get("sort_by", "name") == "name" and self._config.get("sort_ascending", True) is True:
+                self._config["sort_by"] = "modified"
+                self._config["sort_ascending"] = False
+            self._config["default_sort_migrated_v2"] = True
+            self.save()
+        if not self._config.get("mpv_vram_opt_v1", False):
+            changed_mpv = False
+            both_cfg = str(self._config.get("mpv_both_config", "") or "")
+            if both_cfg:
+                repls = [
+                    ("demuxer-max-bytes=1024MiB", "demuxer-max-bytes=150MiB"),
+                    ("demuxer-max-back-bytes=256MiB", "demuxer-max-back-bytes=50MiB"),
+                    ("demuxer-readahead-secs=60", "demuxer-readahead-secs=20"),
+                    ("swapchain-depth=3", "swapchain-depth=2"),
+                    ("vd-lavc-threads=0", "vd-lavc-threads=4"),
+                    ("hwdec=auto-safe", "hwdec=nvdec-copy"),
+                ]
+                new_both = both_cfg
+                for old_s, new_s in repls:
+                    new_both = new_both.replace(old_s, new_s)
+                if new_both != both_cfg:
+                    self._config["mpv_both_config"] = new_both
+                    changed_mpv = True
+            hdr_cfg = str(self._config.get("mpv_hdr_config", "") or "")
+            if hdr_cfg:
+                lines_out = []
+                in_profile = False
+                for ln in hdr_cfg.splitlines():
+                    s = ln.strip()
+                    if s.startswith("["):
+                        in_profile = True
+                    if not in_profile and s.startswith(("profile-cond=", "profile_cond=")):
+                        changed_mpv = True
+                        continue
+                    lines_out.append(ln.replace("hwdec=auto-safe", "hwdec=nvdec-copy"))
+                new_hdr = "\n".join(lines_out)
+                if new_hdr != hdr_cfg:
+                    self._config["mpv_hdr_config"] = new_hdr
+                    changed_mpv = True
+            self._config["mpv_vram_opt_v1"] = True
+            self.save()
 
     def _atomic_write_json(self, target_file: Path, data_snapshot: dict, indent=2, secure_perms: bool = False):
         lock_path = target_file.with_suffix(target_file.suffix + ".lock")

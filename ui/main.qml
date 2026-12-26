@@ -71,6 +71,10 @@ ApplicationWindow {
         settingsDialog.open()
     }
 
+    function openSyncplayPicker(dirPath) {
+        centralFileView.openSyncplayForFolder(dirPath)
+    }
+
     function openNewItemDialog(itemType) {
         var defaults = {
             "folder": { title: "📁 Create New Folder", name: "New Folder" },
@@ -99,12 +103,16 @@ ApplicationWindow {
         id: settingsDialog
     }
 
+    FontInstallDialog {
+        id: fontInstallDialog
+    }
+
     readonly property bool isTextInputFocused: root.activeFocusItem && (
         root.activeFocusItem.toString().indexOf("TextInput") !== -1 ||
         root.activeFocusItem.toString().indexOf("TextField") !== -1 ||
         root.activeFocusItem.toString().indexOf("TextArea") !== -1
     )
-    readonly property bool isModalOpen: conflictDialog.visible || renameConflictDialog.visible || newItemDialog.visible || archivePasswordDialog.visible || archivePeekDialog.visible || settingsDialog.visible || centralFileView.hasOpenModal
+    readonly property bool isModalOpen: conflictDialog.visible || renameConflictDialog.visible || newItemDialog.visible || archivePasswordDialog.visible || archivePeekDialog.visible || settingsDialog.visible || fontInstallDialog.visible || centralFileView.hasOpenModal
 
     Connections {
         target: backend
@@ -150,6 +158,9 @@ ApplicationWindow {
             renameConflictDialog.open()
             conflictNewNameInput.forceActiveFocus()
             conflictNewNameInput.selectAll()
+        }
+        function onFontInstallConflictPrompt(payload) {
+            fontInstallDialog.openWithPlan(payload)
         }
     }
 
@@ -307,7 +318,7 @@ ApplicationWindow {
     Shortcut {
         sequences: ["Alt+Return", "Alt+Enter"]
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive && !root.isModalOpen
+        enabled: !addressBar.isEditingPath && !root.isModalOpen && !root.isTextInputFocused
         onActivated: centralFileView.openPropertiesForSelected()
     }
     Shortcut {
@@ -336,15 +347,28 @@ ApplicationWindow {
         onActivated: addressBar.toggleSearch()
     }
     Shortcut {
+        sequence: "Escape"
+        context: Qt.WindowShortcut
+        enabled: backend && backend.isSearchVisible && !root.isModalOpen && !root.isTextInputFocused
+        onActivated: if (backend) backend.hideSearchOverlay()
+    }
+    Shortcut {
         sequence: "Ctrl+A"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive && !conflictDialog.visible
-        onActivated: if (backend) backend.selectAll()
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
+        onActivated: {
+            if (!backend) return
+            if (backend.isSearchVisible) {
+                backend.selectAllInSearch()
+            } else {
+                backend.selectAll()
+            }
+        }
     }
     Shortcut {
         sequence: "Ctrl+C"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
         onActivated: {
             if (backend) {
                 backend.stageClipboard("", false)
@@ -354,7 +378,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+X"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
         onActivated: {
             if (backend) {
                 backend.stageClipboard("", true)
@@ -364,13 +388,13 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+V"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
         onActivated: root.triggerPasteInCurrentFolder()
     }
     Shortcut {
         sequence: "Ctrl+Z"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive && !root.isModalOpen && !root.isTextInputFocused
+        enabled: !addressBar.isEditingPath && !root.isModalOpen && !root.isTextInputFocused
         onActivated: if (backend) backend.undoLastAction()
     }
     Shortcut {
@@ -381,6 +405,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+D"
         context: Qt.WindowShortcut
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
         onActivated: {
             if (backend && backend.selectedItem && backend.selectedItem.path) {
                 backend.duplicateItem(backend.selectedItem.path)
@@ -390,7 +415,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Delete"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive && !root.isModalOpen && !root.isTextInputFocused
+        enabled: !addressBar.isEditingPath && !root.isModalOpen && !root.isTextInputFocused
         onActivated: {
             if (backend && backend.selectedItem && backend.selectedItem.path) {
                 if (backend.isTrashView) {
@@ -410,7 +435,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "Ctrl+Alt+C"
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive && !root.isModalOpen
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
         onActivated: {
             if (backend) {
                 var target = (backend.selectedItem && backend.selectedItem.path) ? backend.selectedItem.path : backend.currentPath
@@ -421,6 +446,7 @@ ApplicationWindow {
     Shortcut {
         sequence: "F2"
         context: Qt.WindowShortcut
+        enabled: !addressBar.isEditingPath && !root.isTextInputFocused && !root.isModalOpen
         onActivated: {
             if (backend && backend.selectedItem && backend.selectedItem.path) {
                 centralFileView.openRenameForSelected()
@@ -487,11 +513,11 @@ ApplicationWindow {
     Shortcut {
         sequences: ["Return", "Enter", "Space"]
         context: Qt.WindowShortcut
-        enabled: !addressBar.isEditingPath && !addressBar.isSearchActive && !root.isModalOpen && !root.isTextInputFocused
+        enabled: !addressBar.isEditingPath && !root.isModalOpen && !root.isTextInputFocused
         onActivated: {
             if (backend && backend.selectedItem && backend.selectedItem.path) {
                 backend.openEntry(backend.selectedItem.path)
-            } else if (backend) {
+            } else if (backend && !backend.isSearchVisible) {
                 backend.selectByIndex(0)
             }
         }
@@ -913,12 +939,16 @@ ApplicationWindow {
                                     onClicked: function(mouse) {
                                         if (!backend) return
                                         if (mouse.button === Qt.MiddleButton) {
-                                            backend.addTab(modelData.path)
+                                            if (modelData.mounted !== false) {
+                                                backend.addTab(modelData.path)
+                                            } else {
+                                                backend.mountDrive(modelData.path, true)
+                                            }
                                         } else if (mouse.button === Qt.RightButton) {
                                             topStripMenu.targetPath = modelData.path
                                             topStripMenu.popup()
                                         } else {
-                                            backend.navigateTo(modelData.path)
+                                            backend.openEntry(modelData.path)
                                         }
                                     }
                                 }
@@ -977,12 +1007,16 @@ ApplicationWindow {
                                     onClicked: function(mouse) {
                                         if (!backend) return
                                         if (mouse.button === Qt.MiddleButton) {
-                                            backend.addTab(modelData.path)
+                                            if (modelData.mounted !== false) {
+                                                backend.addTab(modelData.path)
+                                            } else {
+                                                backend.mountDrive(modelData.path, true)
+                                            }
                                         } else if (mouse.button === Qt.RightButton) {
                                             topStripMenu.targetPath = modelData.path
                                             topStripMenu.popup()
                                         } else {
-                                            backend.navigateTo(modelData.path)
+                                            backend.openEntry(modelData.path)
                                         }
                                     }
                                 }

@@ -40,6 +40,7 @@ StyledMenu {
     readonly property bool isPinnedTarget: (backend && targetPath !== "") ? backend.isItemPinned(targetPath) : false
     readonly property bool isInTrash: backend ? backend.isTrashView : false
     property string showPath: ""
+    property bool isSearchResult: false
     property bool isAiringItem: false
     property string airingId: ""
     property string airingLinkedPath: ""
@@ -51,6 +52,7 @@ StyledMenu {
     signal requestProperties(string targetPath)
     signal requestAiringLinkModal(string airingId, string airingTitle)
     signal requestBatchRename()
+    signal requestSyncplayPicker(string workPath, string workTitle)
 
     function popupSafe(anchorItem, mouseX, mouseY) {
         if (anchorItem && mouseX !== undefined && mouseY !== undefined) {
@@ -89,7 +91,7 @@ StyledMenu {
     }
 
     StyledMenuItem {
-        visible: backend ? (backend.currentPath === "mediahub://" && !root.isAiringItem) : false
+        visible: (backend && backend.currentPath === "mediahub://" && !root.isAiringItem) || root.isSearchResult
         iconGlyph: "📂"
         text: "Open Containing Folder"
         font.bold: true
@@ -247,7 +249,7 @@ StyledMenu {
         text: "Install / Download Font(s) to System"
         visible: root.canInstallFontsTarget
         font.bold: true
-        onTriggered: if (backend) backend.installFontsToSystem(root.targetPath, "")
+        onTriggered: if (backend) backend.prepareFontInstall(root.targetPath, "")
     }
 
     StyledMenuItem {
@@ -256,6 +258,22 @@ StyledMenu {
         visible: root.isVideoTarget
         font.bold: true
         onTriggered: if (backend) backend.openInMpvCustom(root.targetPath, true)
+    }
+
+    StyledMenuItem {
+        iconGlyph: "🔄"
+        text: "Play in Syncplay"
+        visible: root.isVideoTarget
+        font.bold: true
+        onTriggered: if (backend) backend.launchInSyncplay(root.targetPath, -1)
+    }
+
+    StyledMenuItem {
+        iconGlyph: "🔄"
+        text: "Watch in Syncplay (Choose Episode)..."
+        visible: root.isDir && (root.canResumeTargetFolder || (backend && backend.isMediaLibraryView))
+        font.bold: true
+        onTriggered: root.requestSyncplayPicker(root.targetPath, root.targetName)
     }
 
     // 2. Open With Submenu
@@ -311,7 +329,7 @@ StyledMenu {
         enabled: backend ? (backend.hasClipboardItems || backend.getClipboardPath() !== "") : false
         onTriggered: {
             if (!backend) return
-            var dest = root.isDir ? root.targetPath : backend.currentPath
+            var dest = root.isDir ? root.targetPath : (root.isSearchResult ? backend.getParentDir(root.targetPath) : backend.currentPath)
             backend.pasteToFolder(dest)
         }
     }

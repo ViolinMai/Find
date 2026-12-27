@@ -987,8 +987,18 @@ RowLayout {
                 spacing: 5
                 Text {
                     text: {
-                        if (!resumeBarBtn.resInfo || !resumeBarBtn.resInfo.has_resume) return "▶ Resume"
-                        var base = "▶ Resume " + resumeBarBtn.resInfo.ep_num
+                        if (!resumeBarBtn.resInfo || !resumeBarBtn.resInfo.has_resume) return (backend && backend.isMangaLibraryView) ? "📖 Resume" : "▶ Resume"
+                        var isM = backend && backend.isMangaLibraryView
+                        var epLbl = String(resumeBarBtn.resInfo.ep_num || "")
+                        if (isM) {
+                            epLbl = epLbl.replace(/^#/, "Ch ")
+                            var mBase = "📖 Resume " + epLbl
+                            if (!root.isCompactBar && resumeBarBtn.resInfo.time_str !== "") {
+                                return mBase + " (" + resumeBarBtn.resInfo.time_str + ")"
+                            }
+                            return mBase
+                        }
+                        var base = "▶ Resume " + epLbl
                         if (!root.isCompactBar && resumeBarBtn.resInfo.time_str !== "") {
                             return base + " (" + resumeBarBtn.resInfo.time_str + ")"
                         }
@@ -1012,7 +1022,7 @@ RowLayout {
         // Direct Syncplay Button inside Series/Anime Folder
         Rectangle {
             id: syncplayBarBtn
-            visible: backend ? (backend.isMediaLibraryView && !backend.isMovieFolderView) : false
+            visible: backend ? (backend.isMediaLibraryView && !backend.isMovieFolderView && !backend.isMangaLibraryView) : false
             implicitHeight: Math.round(28 * Theme.scaleFactor)
             implicitWidth: syncplayBarRow.implicitWidth + 12
             radius: Theme.radiusMedium
@@ -1083,7 +1093,7 @@ RowLayout {
 
         // Compact Subtitles Toggle Button (CC)
         Rectangle {
-            visible: backend ? backend.isMediaLibraryView : false
+            visible: backend ? (backend.isMediaLibraryView && !backend.isMangaLibraryView) : false
             implicitHeight: Math.round(28 * Theme.scaleFactor)
             implicitWidth: Math.round(32 * Theme.scaleFactor)
             radius: Theme.radiusMedium

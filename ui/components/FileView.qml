@@ -18,6 +18,18 @@ Rectangle {
     readonly property bool hasOpenModal: permDeleteDialog.visible || airingLinkDialog.visible || desktopMakerModal.visible || propertiesModal.visible || batchRenameModal.visible || syncplayPickerModal.visible || dolphinMenu.visible || dolphinMenu.hasDialogOpen || backgroundMenu.visible
     property int pendingScrollRow: -1
     property int pendingScrollRetries: 0
+    property string activeMangaPosterDir: ""
+
+    Connections {
+        target: backend
+        function onPickerCompleted(paths) {
+            if (paths && paths.length > 0 && root.activeMangaPosterDir !== "") {
+                var targetDir = root.activeMangaPosterDir
+                root.activeMangaPosterDir = ""
+                backend.setMangaCustomPoster(targetDir, paths[0])
+            }
+        }
+    }
 
     function openSyncplayForFolder(dirPath) {
         if (!dirPath) return
@@ -570,6 +582,11 @@ Rectangle {
         }
         onRequestSyncplayPicker: function(workPath, workTitle) {
             syncplayPickerModal.openForWork(workPath, workTitle)
+        }
+        onRequestChangeMangaPoster: function(workPath) {
+            if (!backend || !workPath) return
+            root.activeMangaPosterDir = workPath
+            backend.openInternalPicker("file", "*.png;*.jpg;*.jpeg;*.webp;*.bmp", "Select Manga Poster Image")
         }
     }
 
@@ -1561,7 +1578,7 @@ Rectangle {
                                     required property bool has_movie_poster
 
                                     readonly property bool isWideCardRow: sectionBlock.section_id === "continue_watching" || sectionBlock.section_id === "next_up"
-                                    readonly property bool expandRowForMoviePoster: sectionBlock.section_id === "continue_watching" && sectionBlock.has_movie_poster
+                                    readonly property bool expandRowForMoviePoster: (sectionBlock.section_id === "continue_watching" || sectionBlock.section_id === "next_up") && sectionBlock.has_movie_poster
 
                                     RowLayout {
                                         Layout.fillWidth: true
@@ -2141,6 +2158,7 @@ Rectangle {
                             if (!backend) return Math.round(38 * Theme.scaleFactor)
                             if (backend.isStorageAnalyzerView) return Math.round(48 * Theme.scaleFactor)
                             if (backend.isMovieFolderView) return Math.round(118 * Theme.scaleFactor)
+                            if (backend.isMangaLibraryView) return Math.round(88 * Theme.scaleFactor)
                             if (backend.isMediaLibraryView) return Math.round(74 * Theme.scaleFactor)
                             return Math.round(38 * Theme.scaleFactor)
                         }
@@ -2176,8 +2194,9 @@ Rectangle {
                             width: fileListView.width - Math.round(12 * Theme.scaleFactor)
                             readonly property bool isSeriesFolderWithPoster: (backend ? (backend.isMediaLibraryView && !backend.isMovieFolderView && backend.showSeriesPosters) : false) && model.is_dir
                             readonly property bool isMovieRow: (backend ? backend.isMovieFolderView : false) && model.is_movie_item
+                            readonly property bool isMangaRow: Boolean(model.is_manga_item) || (backend ? backend.isMangaLibraryView : false)
                             readonly property bool isAnalyzerRow: backend ? backend.isStorageAnalyzerView : false
-                            readonly property bool isMediaVideoRow: (backend ? backend.isMediaLibraryView : false) && (!model.is_dir && model.type === "Video" || isSeriesFolderWithPoster || isMovieRow)
+                            readonly property bool isMediaVideoRow: (backend ? backend.isMediaLibraryView : false) && (!model.is_dir && (model.type === "Video" || isMangaRow) || isSeriesFolderWithPoster || isMovieRow)
                             readonly property bool showMovieSeparator: isMovieRow
                             height: fileListView.uniformRowHeight
 
@@ -2233,9 +2252,10 @@ Rectangle {
                                     spacing: 12
 
                                     Item {
-                                        readonly property bool hasVerticalPoster: (rowContainer.isMovieRow || rowContainer.isSeriesFolderWithPoster) && model.poster !== undefined && model.poster !== ""
-                                        implicitWidth: Math.round((hasVerticalPoster ? (rowContainer.isMovieRow ? 70 : 48) : (rowContainer.isMovieRow ? 110 : (rowContainer.isMediaVideoRow ? 92 : 24))) * Theme.scaleFactor)
-                                        implicitHeight: Math.round((hasVerticalPoster ? (rowContainer.isMovieRow ? 102 : 66) : (rowContainer.isMovieRow ? 76 : (rowContainer.isMediaVideoRow ? 54 : 24))) * Theme.scaleFactor)
+                                        readonly property bool hasVerticalPoster: (rowContainer.isMovieRow || rowContainer.isSeriesFolderWithPoster || (rowContainer.isMangaRow && model.is_dir)) && model.poster !== undefined && model.poster !== ""
+                                        readonly property bool isPortraitThumb: hasVerticalPoster || (rowContainer.isMangaRow && !model.is_dir)
+                                        implicitWidth: Math.round((isPortraitThumb ? (rowContainer.isMovieRow ? 70 : 54) : (rowContainer.isMovieRow ? 110 : (rowContainer.isMediaVideoRow ? 92 : 24))) * Theme.scaleFactor)
+                                        implicitHeight: Math.round((isPortraitThumb ? (rowContainer.isMovieRow ? 102 : 76) : (rowContainer.isMovieRow ? 76 : (rowContainer.isMediaVideoRow ? 54 : 24))) * Theme.scaleFactor)
 
                                         FolderPreviewIcon {
                                             anchors.fill: parent
@@ -2259,10 +2279,31 @@ Rectangle {
                                                 fillMode: parent.parent.hasVerticalPoster ? Image.PreserveAspectFit : (rowContainer.isMediaVideoRow ? Image.PreserveAspectCrop : Image.PreserveAspectFit)
                                                 sourceSize.width: isVectorSvg ? Math.round(width * Screen.devicePixelRatio * 2.0) : 0
                                                 sourceSize.height: isVectorSvg ? Math.round(height * Screen.devicePixelRatio * 2.0) : 0
+                                                opacity: (rowContainer.isMediaVideoRow && !model.is_dir && Boolean(model.is_watched)) ? 0.45 : 1.0
                                                 asynchronous: !isVectorSvg
                                                 cache: true
                                                 smooth: true
                                                 mipmap: true
+                                            }
+
+                                            // Small corner checkmark on List View read manga/video thumbnail (dimming applied directly to Image alpha)
+                                            Rectangle {
+                                                visible: rowContainer.isMediaVideoRow && !model.is_dir && Boolean(model.is_watched)
+                                                anchors.right: parent.right
+                                                anchors.top: parent.top
+                                                anchors.margins: 3
+                                                width: Math.round(16 * Theme.scaleFactor)
+                                                height: Math.round(16 * Theme.scaleFactor)
+                                                radius: width / 2
+                                                color: "#10b981"
+
+                                                Text {
+                                                    anchors.centerIn: parent
+                                                    text: "✓"
+                                                    color: "#ffffff"
+                                                    font.pixelSize: Math.round(9.5 * Theme.scaleFactor)
+                                                    font.bold: true
+                                                }
                                             }
                                         }
 
@@ -2711,7 +2752,7 @@ Rectangle {
                             onTriggered: fileGridView.probeVisibleGridRange()
                         }
 
-                        readonly property bool isMoviePosterGrid: backend ? (backend.isMovieFolderView || (backend.isMediaLibraryView && backend.showSeriesPosters)) : false
+                        readonly property bool isMoviePosterGrid: backend ? (backend.isMovieFolderView || backend.isMangaLibraryView || (backend.isMediaLibraryView && backend.showSeriesPosters)) : false
                         readonly property int availGridWidth: Math.max(100, fileGridView.width - Math.round(14 * Theme.scaleFactor))
                         readonly property int minCardSize: Math.round((isMoviePosterGrid ? 165 : 145) * Theme.scaleFactor)
                         readonly property int targetCols: (backend && backend.gridColumns > 0) ? backend.gridColumns : Math.max(1, Math.floor(availGridWidth / minCardSize))
@@ -2831,6 +2872,9 @@ Rectangle {
                                         }
 
                                         Item {
+                                            readonly property bool isGridMangaOrVideo: !model.is_dir && (model.type === "Video" || Boolean(model.is_manga_item) || (backend && backend.isMangaLibraryView))
+                                            readonly property bool isGridDone: isGridMangaOrVideo && Boolean(model.is_watched)
+                                            readonly property real isGridProg: isGridMangaOrVideo ? Number(model.progress || 0) : 0
                                             visible: gridContainer.hasMoviePoster || (!model.is_dir && gridContainer.hasMediaThumb)
                                             anchors.fill: parent
 
@@ -2848,6 +2892,7 @@ Rectangle {
                                                 fillMode: Image.PreserveAspectFit
                                                 sourceSize.width: isVectorSvg ? Math.round(width * Screen.devicePixelRatio * 2.0) : 0
                                                 sourceSize.height: isVectorSvg ? Math.round(height * Screen.devicePixelRatio * 2.0) : 0
+                                                opacity: parent.isGridDone ? 0.42 : 1.0
                                                 asynchronous: !isVectorSvg
                                                 cache: true
                                                 smooth: true
@@ -2855,14 +2900,80 @@ Rectangle {
                                             }
 
                                             Rectangle {
+                                                readonly property bool isGridMangaOrVideo: parent.isGridMangaOrVideo
+                                                readonly property bool isGridDone: parent.isGridDone
+                                                readonly property real isGridProg: parent.isGridProg
                                                 anchors.centerIn: thumbImg
-                                                width: thumbImg.paintedWidth > 0 ? thumbImg.paintedWidth : 0
-                                                height: thumbImg.paintedHeight > 0 ? thumbImg.paintedHeight : 0
-                                                radius: Math.round(8 * Theme.scaleFactor)
+                                                width: thumbImg.paintedWidth > 0 ? Math.round(thumbImg.paintedWidth) : 0
+                                                height: thumbImg.paintedHeight > 0 ? Math.round(thumbImg.paintedHeight) : 0
+                                                radius: Math.max(6, Math.min(width, height) * 0.08)
                                                 color: "transparent"
                                                 border.color: gridContainer.isSelected ? Theme.accent : "transparent"
                                                 border.width: gridContainer.isSelected ? 2 : 0
-                                                visible: thumbImg.status === Image.Ready
+                                                clip: true
+                                                visible: thumbImg.status === Image.Ready && width > 0 && height > 0
+
+                                                // Top-right green check circle (dimming is applied directly via thumbImg.opacity for pixel-exact corner match!)
+                                                Rectangle {
+                                                    visible: parent.isGridDone
+                                                    anchors.right: parent.right
+                                                    anchors.top: parent.top
+                                                    anchors.margins: 6
+                                                    width: Math.round(22 * Theme.scaleFactor)
+                                                    height: Math.round(22 * Theme.scaleFactor)
+                                                    radius: width / 2
+                                                    color: "#10b981"
+
+                                                    Text {
+                                                        anchors.centerIn: parent
+                                                        text: "✓"
+                                                        color: "#ffffff"
+                                                        font.pixelSize: Math.round(11 * Theme.scaleFactor)
+                                                        font.bold: true
+                                                    }
+                                                }
+
+                                                // Centered READ / WATCHED pill
+                                                Rectangle {
+                                                    visible: parent.isGridDone
+                                                    anchors.centerIn: parent
+                                                    implicitWidth: gridDoneTxt.implicitWidth + Math.round(16 * Theme.scaleFactor)
+                                                    implicitHeight: Math.round(22 * Theme.scaleFactor)
+                                                    radius: Math.round(11 * Theme.scaleFactor)
+                                                    color: "#cc071f17"
+                                                    border.color: "#10b981"
+                                                    border.width: 1
+
+                                                    Text {
+                                                        id: gridDoneTxt
+                                                        anchors.centerIn: parent
+                                                        text: (Boolean(model.is_manga_item) || (backend && backend.isMangaLibraryView)) ? "✓ READ" : "✓ WATCHED"
+                                                        color: "#34d399"
+                                                        font.pixelSize: Math.round(9 * Theme.scaleFactor)
+                                                        font.bold: true
+                                                        font.letterSpacing: 0.6
+                                                    }
+                                                }
+
+                                                // Sleek 4px progress bar along bottom edge for in-progress chapters/episodes
+                                                Rectangle {
+                                                    visible: parent.isGridMangaOrVideo && !parent.isGridDone && parent.isGridProg > 0.0
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.bottom: parent.bottom
+                                                    anchors.margins: 6
+                                                    height: Math.max(4, Math.round(4 * Theme.scaleFactor))
+                                                    radius: height / 2
+                                                    color: "#88000000"
+                                                    clip: true
+
+                                                    Rectangle {
+                                                        width: Math.max(6, parent.width * Math.min(1.0, Math.max(0.0, parent.parent.isGridProg)))
+                                                        height: parent.height
+                                                        radius: parent.radius
+                                                        color: (Boolean(model.is_manga_item) || (backend && backend.isMangaLibraryView)) ? "#0a84ff" : Theme.accent
+                                                    }
+                                                }
 
                                                 Rectangle {
                                                     visible: model.type === "Video" && model.is_hdr

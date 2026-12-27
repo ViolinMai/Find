@@ -33,6 +33,18 @@ ApplicationWindow {
     readonly property bool isViewingMoviePage: activeMovieWorkPath !== ""
     property string activeToastText: ""
     property var currentShowSummary: ({})
+    property string activeMangaPosterDir: ""
+
+    Connections {
+        target: backend
+        function onPickerCompleted(paths) {
+            if (paths && paths.length > 0 && mhWindow.activeMangaPosterDir !== "") {
+                var targetDir = mhWindow.activeMangaPosterDir
+                mhWindow.activeMangaPosterDir = ""
+                backend.setMangaCustomPoster(targetDir, paths[0])
+            }
+        }
+    }
 
     readonly property string activeBackdropSource: {
         if (isViewingMoviePage && currentMovieSummary) {
@@ -603,7 +615,7 @@ ApplicationWindow {
                             required property bool has_movie_poster
 
                             readonly property bool isWideCardRow: secRowLayout.section_id === "continue_watching" || secRowLayout.section_id === "next_up"
-                            readonly property bool expandRowForMoviePoster: secRowLayout.section_id === "continue_watching" && secRowLayout.has_movie_poster
+                            readonly property bool expandRowForMoviePoster: secRowLayout.isWideCardRow && secRowLayout.has_movie_poster
 
                             RowLayout {
                                 Layout.fillWidth: true
@@ -662,8 +674,8 @@ ApplicationWindow {
 
                                 delegate: Item {
                                     id: cardItemContainer
-                                    readonly property bool isMovieCardInWideRow: secRowLayout.section_id === "continue_watching" && Boolean(model.is_movie_item)
-                                    readonly property bool isWideCard: secRowLayout.isWideCardRow && !isMovieCardInWideRow
+                                    readonly property bool isPortraitCardInWideRow: secRowLayout.isWideCardRow && (Boolean(model.is_movie_item) || Boolean(model.is_manga_item))
+                                    readonly property bool isWideCard: secRowLayout.isWideCardRow && !isPortraitCardInWideRow
                                     readonly property int cardW: Math.round((isWideCard ? 248 : 162) * mhWindow.s)
                                     readonly property int cardH: Math.round((isWideCard ? 194 : 262) * mhWindow.s)
                                     readonly property bool enable3d: backend ? backend.mediaHub3dCards : true
@@ -860,7 +872,7 @@ ApplicationWindow {
                                                                 Text {
                                                                     id: watchedLabelText
                                                                     anchors.centerIn: parent
-                                                                    text: "WATCHED"
+                                                                    text: model.is_manga_item ? "READ" : "WATCHED"
                                                                     color: "#ffffff"
                                                                     font.pixelSize: Math.round(10 * mhWindow.s)
                                                                     font.bold: true
@@ -1665,10 +1677,11 @@ ApplicationWindow {
                             Text {
                                 text: {
                                     var d = resumePillComponent.resData
+                                    var isManga = Boolean(mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_manga)
                                     if (resumePillComponent.hasResumeProgress) {
-                                        return "Resume EP " + (d.ep_num || "1") + (d.time_str ? " (" + d.time_str + ")" : "")
+                                        return (isManga ? "Resume Ch " : "Resume EP ") + (d.ep_num || "1") + (d.time_str ? " (" + d.time_str + ")" : "")
                                     }
-                                    return "Play Show"
+                                    return isManga ? "Start Reading" : "Play Show"
                                 }
                                 color: "#ffffff"
                                 font.pixelSize: mhWindow.fontSmall
@@ -1689,6 +1702,7 @@ ApplicationWindow {
                     }
 
                     component SyncplayPill: Rectangle {
+                        visible: !(mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_manga)
                         implicitHeight: Math.round(36 * mhWindow.s)
                         implicitWidth: syncShowInner.implicitWidth + Math.round(22 * mhWindow.s)
                         radius: Math.round(height / 2)
@@ -1788,7 +1802,7 @@ ApplicationWindow {
                             Text {
                                 anchors.centerIn: parent
                                 visible: !headerPosterBox.hasPoster
-                                text: "📺"
+                                text: (mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_manga) ? "📖" : "📺"
                                 font.pixelSize: Math.round((showHeaderBanner.layoutMode === 2 ? 24 : 32) * mhWindow.s)
                             }
 
@@ -1830,7 +1844,7 @@ ApplicationWindow {
                                 spacing: 8
 
                                 Text {
-                                    text: "Episodes: " + ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.episode_count !== undefined) ? mhWindow.currentShowSummary.episode_count : "0")
+                                    text: ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_manga) ? "Chapters: " : "Episodes: ") + ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.episode_count !== undefined) ? mhWindow.currentShowSummary.episode_count : "0")
                                     color: Theme.mhAccent
                                     font.pixelSize: mhWindow.fontSmall
                                     font.bold: true
@@ -1850,7 +1864,7 @@ ApplicationWindow {
                                 }
                                 Text { text: "•"; color: Theme.textTertiary; font.bold: true }
                                 Text {
-                                    text: "Time: " + ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.total_duration) ? mhWindow.currentShowSummary.total_duration : "-")
+                                    text: (mhWindow.currentShowSummary && mhWindow.currentShowSummary.is_manga ? "Progress: " : "Time: ") + ((mhWindow.currentShowSummary && mhWindow.currentShowSummary.total_duration) ? mhWindow.currentShowSummary.total_duration : "-")
                                     color: Theme.textSecondary
                                     font.pixelSize: mhWindow.fontSmall
                                     font.bold: true
@@ -2118,8 +2132,9 @@ ApplicationWindow {
 
                     delegate: Rectangle {
                         id: epRowBox
+                        readonly property bool isMangaRow: Boolean(model.is_manga_item) || (backend ? backend.isMangaLibraryView : false)
                         width: episodesList.width - Math.round(10 * mhWindow.s)
-                        height: Math.round(78 * mhWindow.s)
+                        height: Math.round((isMangaRow ? 88 : 78) * mhWindow.s)
                         radius: Math.round(12 * mhWindow.s)
                         color: epMouse.containsMouse
                                ? Qt.rgba(Theme.mhAccent.r, Theme.mhAccent.g, Theme.mhAccent.b, 0.16)
@@ -2145,11 +2160,11 @@ ApplicationWindow {
                             anchors.rightMargin: Math.round(12 * mhWindow.s)
                             spacing: Math.round(12 * mhWindow.s)
 
-                            // Episode Thumbnail with Lazy Rounded Mask (Active only when episodesList is visible)
+                            // Episode / Chapter Thumbnail with Lazy Rounded Mask
                             Rectangle {
                                 id: epThumbContainer
-                                Layout.preferredWidth: Math.round(114 * mhWindow.s)
-                                Layout.preferredHeight: Math.round(64 * mhWindow.s)
+                                Layout.preferredWidth: Math.round((epRowBox.isMangaRow ? 54 : 114) * mhWindow.s)
+                                Layout.preferredHeight: Math.round((epRowBox.isMangaRow ? 74 : 64) * mhWindow.s)
                                 radius: Math.round(10 * mhWindow.s)
                                 color: "#14161f"
 
@@ -2202,7 +2217,7 @@ ApplicationWindow {
                                             Text {
                                                 id: epWatchedBadgeTxt
                                                 anchors.centerIn: parent
-                                                text: "WATCHED"
+                                                text: epRowBox.isMangaRow ? "READ" : "WATCHED"
                                                 color: "#ffffff"
                                                 font.pixelSize: Math.round(8 * mhWindow.s)
                                                 font.bold: true
@@ -2457,6 +2472,11 @@ ApplicationWindow {
         }
         onRequestSyncplayPicker: function(workPath, workTitle) {
             mhSyncplayDialog.openForWork(workPath, workTitle)
+        }
+        onRequestChangeMangaPoster: function(workPath) {
+            if (!backend || !workPath) return
+            mhWindow.activeMangaPosterDir = workPath
+            backend.openInternalPicker("file", "*.png;*.jpg;*.jpeg;*.webp;*.bmp", "Select Manga Poster Image")
         }
     }
 

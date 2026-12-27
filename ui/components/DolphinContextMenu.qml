@@ -53,6 +53,8 @@ StyledMenu {
     signal requestAiringLinkModal(string airingId, string airingTitle)
     signal requestBatchRename()
     signal requestSyncplayPicker(string workPath, string workTitle)
+    signal requestChangeMangaPoster(string workPath)
+    readonly property bool isMangaTarget: (backend && targetPath !== "") ? (root.isDir ? backend.isMangaWorkFolder(targetPath) : backend.isMangaFile(targetPath)) : false
 
     function popupSafe(anchorItem, mouseX, mouseY) {
         if (anchorItem && mouseX !== undefined && mouseY !== undefined) {
@@ -271,9 +273,25 @@ StyledMenu {
     StyledMenuItem {
         iconGlyph: "🔄"
         text: "Watch in Syncplay (Choose Episode)..."
-        visible: root.isDir && (root.canResumeTargetFolder || (backend && backend.isMediaLibraryView))
+        visible: root.isDir && !root.isMangaTarget && (root.canResumeTargetFolder || (backend && backend.isMediaLibraryView))
         font.bold: true
         onTriggered: root.requestSyncplayPicker(root.targetPath, root.targetName)
+    }
+
+    StyledMenuItem {
+        iconGlyph: "📖"
+        text: "Open in AetherView"
+        visible: root.isMangaTarget
+        font.bold: true
+        onTriggered: if (backend) backend.openInAetherView(root.targetPath)
+    }
+
+    StyledMenuItem {
+        iconGlyph: "🖼️"
+        text: "Change Manga Poster..."
+        visible: root.isDir && root.isMangaTarget
+        font.bold: true
+        onTriggered: root.requestChangeMangaPoster(root.targetPath)
     }
 
     // 2. Open With Submenu
@@ -471,6 +489,24 @@ StyledMenu {
         }
         StyledMenuItem {
             visible: root.isDir
+            iconGlyph: "📖"
+            text: "Set Folder as Manga Library"
+            onTriggered: if (backend) backend.addMediaLibrary(root.targetPath, "manga")
+        }
+        StyledMenuItem {
+            visible: root.isDir && root.isMangaTarget
+            iconGlyph: "🖼️"
+            text: "Change Manga Poster..."
+            onTriggered: root.requestChangeMangaPoster(root.targetPath)
+        }
+        StyledMenuItem {
+            visible: root.isDir && root.isMangaTarget && backend && backend.hasMangaCustomPoster(root.targetPath)
+            iconGlyph: "↺"
+            text: "Reset Manga Poster to Ch. 1"
+            onTriggered: if (backend) backend.resetMangaCustomPoster(root.targetPath)
+        }
+        StyledMenuItem {
+            visible: root.isDir
             iconGlyph: "🎞️"
             text: (backend && backend.isFolderMarkedAsMovie(root.targetPath))
                   ? "Unmark Movie Folder Mode"
@@ -480,13 +516,13 @@ StyledMenu {
         StyledMenuItem {
             visible: !root.isDir && (backend ? backend.isMediaLibraryView : false)
             iconGlyph: "✓"
-            text: "Mark Episode/Movie as Watched"
+            text: root.isMangaTarget ? "Mark Chapter as Read" : "Mark Episode/Movie as Watched"
             onTriggered: if (backend) backend.markMediaWatched(root.targetPath, true)
         }
         StyledMenuItem {
             visible: !root.isDir && (backend ? backend.isMediaLibraryView : false)
             iconGlyph: "↺"
-            text: "Reset Watch Progress"
+            text: root.isMangaTarget ? "Reset Reading Progress" : "Reset Watch Progress"
             onTriggered: if (backend) backend.markMediaWatched(root.targetPath, false)
         }
         StyledMenuItem {

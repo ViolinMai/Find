@@ -34,6 +34,7 @@ class FileListModel(QAbstractListModel):
     IsPinnedRole = Qt.ItemDataRole.UserRole + 29
     IsMissingEpRole = Qt.ItemDataRole.UserRole + 30
     SeasonNumRole = Qt.ItemDataRole.UserRole + 31
+    IsMangaItemRole = Qt.ItemDataRole.UserRole + 32
 
     FIELD_TO_ROLE = {
         "name": NameRole,
@@ -67,6 +68,7 @@ class FileListModel(QAbstractListModel):
         "is_pinned": IsPinnedRole,
         "is_missing_episode": IsMissingEpRole,
         "season_num": SeasonNumRole,
+        "is_manga_item": IsMangaItemRole,
     }
 
     def __init__(self, parent=None):
@@ -147,6 +149,8 @@ class FileListModel(QAbstractListModel):
         elif role == self.SeasonNumRole:
             val = entry.get("season_num", -1)
             return int(val) if val is not None else -1
+        elif role == self.IsMangaItemRole:
+            return bool(entry.get("is_manga_item", False))
         return None
 
     def roleNames(self):
@@ -182,6 +186,7 @@ class FileListModel(QAbstractListModel):
             self.IsPinnedRole: b"is_pinned",
             self.IsMissingEpRole: b"is_missing_episode",
             self.SeasonNumRole: b"season_num",
+            self.IsMangaItemRole: b"is_manga_item",
         }
 
     def sync_selection_paths(self, new_paths: list):
@@ -480,6 +485,7 @@ class MediaHubCardModel(QAbstractListModel):
     IsGoingTightRole = Qt.ItemDataRole.UserRole + 29
     ArtSourceRole = Qt.ItemDataRole.UserRole + 30
     ShowPathRole = Qt.ItemDataRole.UserRole + 31
+    IsMangaItemRole = Qt.ItemDataRole.UserRole + 32
 
     FIELD_TO_ROLE = {
         "name": NameRole,
@@ -513,6 +519,7 @@ class MediaHubCardModel(QAbstractListModel):
         "is_going_tight": IsGoingTightRole,
         "_art_source": ArtSourceRole,
         "show_path": ShowPathRole,
+        "is_manga_item": IsMangaItemRole,
     }
 
     def __init__(self, parent=None):
@@ -523,12 +530,20 @@ class MediaHubCardModel(QAbstractListModel):
     def _compute_art_source(card: dict) -> str:
         is_dir = bool(card.get("is_dir", False))
         is_movie = bool(card.get("is_movie_item", False))
+        is_manga = bool(card.get("is_manga_item", False))
         is_recent_batch = bool(card.get("is_recently_added_card", False))
         is_airing = bool(card.get("is_airing_card", False))
         poster = str(card.get("poster") or "")
         thumb = str(card.get("thumb") or "")
 
-        # Vertical cards (Movies, Series Folders, Recently Added rows, Airing cards) ALWAYS prioritize the main work Poster!
+        # Manga chapters ALWAYS prioritize their own first-page thumbnail over the series poster!
+        if is_manga and not is_dir and not is_recent_batch:
+            if thumb:
+                return "file://" + thumb
+            if poster:
+                return "file://" + poster
+
+        # Vertical cards (Movies, Series/Manga Folders, Recently Added rows, Airing cards) ALWAYS prioritize the main work Poster!
         if is_airing or is_recent_batch or is_dir or is_movie:
             if poster:
                 return "file://" + poster
@@ -622,6 +637,8 @@ class MediaHubCardModel(QAbstractListModel):
             return str(c.get("_art_source", ""))
         elif role == self.ShowPathRole:
             return str(c.get("show_path", ""))
+        elif role == self.IsMangaItemRole:
+            return bool(c.get("is_manga_item", False))
         return None
 
     def roleNames(self):
@@ -657,6 +674,7 @@ class MediaHubCardModel(QAbstractListModel):
             self.IsGoingTightRole: b"is_going_tight",
             self.ArtSourceRole: b"art_source",
             self.ShowPathRole: b"show_path",
+            self.IsMangaItemRole: b"is_manga_item",
         }
 
     def sync_cards(self, new_cards: list):
@@ -876,7 +894,7 @@ class MediaHubSectionModel(QAbstractListModel):
             card_model.sync_cards(items_list)
 
             has_movie_poster = any(
-                bool(itm.get("is_movie_item", False))
+                bool(itm.get("is_movie_item", False)) or bool(itm.get("is_manga_item", False))
                 for itm in items_list
             )
             new_sec_entry = {

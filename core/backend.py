@@ -20,7 +20,7 @@ from PySide6.QtGui import QGuiApplication, QDrag, QPixmap, QPainter, QColor, QFo
 from PySide6.QtCore import QMimeData
 from core.models import FileListModel, MediaHubSectionModel
 from core.config import ConfigManager
-from core.thumbnails import ThumbnailManager, IMAGE_EXTS, VIDEO_EXTS
+from core.thumbnails import ThumbnailManager, IMAGE_EXTS, VIDEO_EXTS, MANGA_EXTS
 
 SUBTITLE_EXTS = {".srt", ".ass", ".ssa", ".sub", ".vtt", ".idx", ".sup", ".smi"}
 FONT_EXTS = {".ttf", ".otf", ".woff", ".woff2", ".ttc"}
@@ -1156,7 +1156,8 @@ class DirectoryLoaderTask(QRunnable):
         thumb_mgr,
         folder_size_cache,
         signals,
-        mediahub_only_videos: bool = False
+        mediahub_only_videos: bool = False,
+        lib_mode: str = ""
     ):
         super().__init__()
         self.target_path_str = target_path_str
@@ -1173,6 +1174,7 @@ class DirectoryLoaderTask(QRunnable):
         self.folder_size_cache = folder_size_cache
         self.signals = signals
         self.mediahub_only_videos = bool(mediahub_only_videos)
+        self.lib_mode = str(lib_mode or "")
 
     def run(self):
         entries = []
@@ -1194,9 +1196,13 @@ class DirectoryLoaderTask(QRunnable):
 
                         ext_lower = Path(entry.name).suffix.lower() if not is_dir else ""
 
-                        # In standalone MediaHub (--mh), strictly show only directories & video files (hides .part, .aria2, etc.)
-                        if self.mediahub_only_videos and not is_dir and ext_lower not in VIDEO_EXTS:
-                            continue
+                        # In standalone MediaHub (--mh), show directories & videos (or CBZ/PDF inside manga libraries)
+                        if self.mediahub_only_videos and not is_dir:
+                            if self.lib_mode == "manga":
+                                if ext_lower not in MANGA_EXTS:
+                                    continue
+                            elif ext_lower not in VIDEO_EXTS:
+                                continue
 
                         # Hide subtitle files automatically inside Media Library unless toggled with 'C'
                         if self.is_media_lib and not is_dir and not self.show_subtitles and ext_lower in SUBTITLE_EXTS:
@@ -1243,6 +1249,7 @@ class DirectoryLoaderTask(QRunnable):
                         is_watched = False
                         is_new = False
                         is_movie_item = False
+                        is_manga_item = False
                         is_hdr = False
 
                         if self.is_media_lib and not is_dir and ext_lower in VIDEO_EXTS:
@@ -1257,6 +1264,16 @@ class DirectoryLoaderTask(QRunnable):
                             cached_hdr = self.get_cached_hdr_func(entry.path, raw_mod)
                             if cached_hdr is not None:
                                 is_hdr = bool(cached_hdr)
+                        elif self.lib_mode == "manga" and not is_dir and ext_lower in MANGA_EXTS:
+                            is_manga_item = True
+                            p_info = self.get_progress_func(entry.path)
+                            progress_val = float(p_info.get("progress", 0.0))
+                            is_watched = bool(p_info.get("watched", False))
+                            newest_ts = max(raw_mod, raw_created)
+                            if not is_watched and (now_ts - newest_ts) <= seven_days_sec:
+                                is_new = True
+                        elif self.lib_mode == "manga" and is_dir:
+                            is_manga_item = True
 
                         entries.append({
                             "name": entry.name,
@@ -1277,6 +1294,7 @@ class DirectoryLoaderTask(QRunnable):
                             "is_watched": is_watched,
                             "is_new": is_new,
                             "is_movie_item": is_movie_item,
+                            "is_manga_item": is_manga_item,
                             "is_hdr": is_hdr,
                             "episode_title": "",
                             "overview": "",
@@ -1960,8 +1978,11 @@ class MediaHubBuilderTask(QRunnable):
             pass
 
         icon, file_type = self.backend._determine_icon_and_type(p_obj, is_dir)
+        ext_low = p_obj.suffix.lower() if not is_dir else ""
+        lib_mode = self.backend._get_media_library_mode(target_path)
+        is_manga_flag = bool(lib_mode == "manga" or (not is_dir and ext_low in MANGA_EXTS))
         existing_thumb = self.backend.thumb_mgr.get_existing_thumbnail(target_path) if not is_dir else ""
-        if not existing_thumb and not is_dir and p_obj.suffix.lower() in VIDEO_EXTS:
+        if not existing_thumb and not is_dir and (ext_low in VIDEO_EXTS or ext_low in MANGA_EXTS):
             self.backend.thumb_mgr.request_thumbnail(target_path)
 
         folder_previews = self.backend.thumb_mgr.get_cached_folder_preview(target_path) if is_dir else []
@@ -1973,16 +1994,19 @@ class MediaHubBuilderTask(QRunnable):
         watched_val = bool(override_watched if override_watched is not None else p_info.get("watched", False))
 
         _, is_in_movie_dir = self.backend._check_path_in_media_library(target_path)
-        jf_meta = self.backend.jf_bridge.get_cached_item(target_path)
+        jf_meta = {} if is_manga_flag else self.backend.jf_bridge.get_cached_item(target_path)
 
-        parent_jf = self.backend.jf_bridge.get_cached_item(str(p_obj.parent)) if not is_dir else {}
-        if not parent_jf and not is_dir and self.backend.jf_bridge.is_season_folder_name(p_obj.parent.name):
+        parent_jf = {} if is_manga_flag else (self.backend.jf_bridge.get_cached_item(str(p_obj.parent)) if not is_dir else {})
+        if not is_manga_flag and not parent_jf and not is_dir and self.backend.jf_bridge.is_season_folder_name(p_obj.parent.name):
             parent_jf = self.backend.jf_bridge.get_cached_item(str(p_obj.parent.parent))
 
-        is_movie_flag = bool(is_in_movie_dir or (jf_meta and jf_meta.get("item_type") == "Movie"))
+        is_movie_flag = False if is_manga_flag else bool(is_in_movie_dir or (jf_meta and jf_meta.get("item_type") == "Movie"))
         poster = override_poster or (jf_meta.get("poster") if jf_meta else "") or (parent_jf.get("poster") if parent_jf else "")
         if not poster:
-            if is_dir:
+            if is_manga_flag:
+                work_dir = target_path if is_dir else str(p_obj.parent)
+                poster = self.backend._resolve_manga_poster_candidate(work_dir)
+            elif is_dir:
                 poster = self.backend._resolve_folder_poster_candidate(target_path)
             elif not is_movie_flag:
                 cand_show_dir = str(p_obj.parent.parent if self.backend.jf_bridge.is_season_folder_name(p_obj.parent.name) else p_obj.parent)
@@ -1994,6 +2018,8 @@ class MediaHubBuilderTask(QRunnable):
 
         if is_dir:
             show_folder_path = target_path
+        elif is_manga_flag:
+            show_folder_path = str(p_obj.parent)
         elif not is_movie_flag:
             show_folder_path = str(p_obj.parent.parent if self.backend.jf_bridge.is_season_folder_name(p_obj.parent.name) else p_obj.parent)
         else:
@@ -2002,31 +2028,41 @@ class MediaHubBuilderTask(QRunnable):
         if not series_title and not is_dir and not is_movie_flag:
             series_title = Path(show_folder_path).name
 
-        ep_badge, _ = self.backend._parse_episode_info(p_obj.name) if not is_dir else ("", None)
-        if not badge_text and ep_badge:
-            badge_text = f"EP {ep_badge.lstrip('0') or '0'}"
-
-        raw_jf_title = (jf_meta.get("title") if jf_meta else "")
-        if not is_dir and not is_movie_flag:
-            if raw_jf_title and raw_jf_title.lower() != series_title.lower():
-                ep_title = f"EP {ep_badge.lstrip('0') or '0'} - {raw_jf_title}" if ep_badge and not raw_jf_title.lower().startswith(("ep", "episode")) else raw_jf_title
-            elif ep_badge:
-                ep_title = f"Episode {ep_badge.lstrip('0') or '0'}"
-            else:
-                ep_title = p_obj.stem
-            # Headline is the episode name; subtitle is the clickable show name
-            display_title = ep_title
+        if is_manga_flag and not is_dir:
+            ch_badge, _ = self.backend._parse_chapter_info(p_obj.name)
+            ep_badge = ch_badge
+            if not badge_text and ch_badge:
+                badge_text = ch_badge
+            clean_ch = self.backend._format_manga_display_title(p_obj.name)
+            ep_title = clean_ch
+            display_title = clean_ch
             sub_line = subtitle_text or series_title or p_obj.parent.name
         else:
-            ep_title = raw_jf_title or p_obj.stem
-            display_title = ep_title if not is_dir else (raw_jf_title or p_obj.name)
-            sub_line = subtitle_text or (series_title if series_title else p_obj.name)
+            ep_badge, _ = self.backend._parse_episode_info(p_obj.name) if not is_dir else ("", None)
+            if not badge_text and ep_badge:
+                badge_text = f"EP {ep_badge.lstrip('0') or '0'}"
+
+            raw_jf_title = (jf_meta.get("title") if jf_meta else "")
+            if not is_dir and not is_movie_flag:
+                if raw_jf_title and raw_jf_title.lower() != series_title.lower():
+                    ep_title = f"EP {ep_badge.lstrip('0') or '0'} - {raw_jf_title}" if ep_badge and not raw_jf_title.lower().startswith(("ep", "episode")) else raw_jf_title
+                elif ep_badge:
+                    ep_title = f"Episode {ep_badge.lstrip('0') or '0'}"
+                else:
+                    ep_title = p_obj.stem
+                # Headline is the episode name; subtitle is the clickable show name
+                display_title = ep_title
+                sub_line = subtitle_text or series_title or p_obj.parent.name
+            else:
+                ep_title = raw_jf_title or p_obj.stem
+                display_title = ep_title if not is_dir else (raw_jf_title or p_obj.name)
+                sub_line = subtitle_text or (series_title if series_title else p_obj.name)
 
         is_hdr = False
         is_new_flag = False
         now_sec = time.time()
         seven_days = 7 * 86400
-        if not is_dir and p_obj.suffix.lower() in VIDEO_EXTS:
+        if not is_dir and ext_low in VIDEO_EXTS:
             newest_ts = max(raw_mod, raw_created)
             if not watched_val and newest_ts > 0 and (now_sec - newest_ts) <= seven_days:
                 is_new_flag = True
@@ -2035,6 +2071,10 @@ class MediaHubBuilderTask(QRunnable):
                 is_hdr = bool(cached_hdr)
             elif hasattr(self, "_unprobed_hdr_items"):
                 self._unprobed_hdr_items.append((target_path, raw_mod))
+        elif not is_dir and is_manga_flag:
+            newest_ts = max(raw_mod, raw_created)
+            if not watched_val and newest_ts > 0 and (now_sec - newest_ts) <= seven_days:
+                is_new_flag = True
 
         return {
             "name": p_obj.name,
@@ -2058,7 +2098,8 @@ class MediaHubBuilderTask(QRunnable):
             "progress": round(prog_val, 4),
             "is_watched": watched_val,
             "is_new": is_new_flag,
-            "is_movie_item": bool(is_in_movie_dir or (jf_meta and jf_meta.get("item_type") == "Movie")),
+            "is_movie_item": is_movie_flag,
+            "is_manga_item": is_manga_flag,
             "is_hdr": is_hdr,
             "episode_title": ep_title,
             "overview": (jf_meta.get("overview") if jf_meta else "") or (parent_jf.get("overview") if parent_jf else ""),
@@ -2128,8 +2169,19 @@ class MediaHubBuilderTask(QRunnable):
                 continue
             mins, secs = divmod(int(item["position"]), 60)
             pct_int = int(round(item["progress"] * 100))
-            ep_b, _ = self.backend._parse_episode_info(Path(item["path"]).name)
-            b_str = f"EP {ep_b.lstrip('0') or '0'} • {pct_int}%" if ep_b else f"{pct_int}% ({mins:02d}:{secs:02d})"
+            p_ext = Path(item["path"]).suffix.lower()
+            if p_ext in MANGA_EXTS:
+                ch_b, _ = self.backend._parse_chapter_info(Path(item["path"]).name)
+                pd = self.backend.config_mgr.get_media_progress(item["path"])
+                tot_pg = int(pd.get("total_pages") or pd.get("duration") or 0)
+                cur_pg = int(pd.get("page", max(0, int(item["position"]) - 1))) + 1 if tot_pg > 0 else int(item["position"])
+                if tot_pg > 0:
+                    b_str = f"{ch_b} • P.{cur_pg}/{tot_pg}"
+                else:
+                    b_str = f"{ch_b} • {pct_int}%"
+            else:
+                ep_b, _ = self.backend._parse_episode_info(Path(item["path"]).name)
+                b_str = f"EP {ep_b.lstrip('0') or '0'} • {pct_int}%" if ep_b else f"{pct_int}% ({mins:02d}:{secs:02d})"
             continue_items.append(
                 self._build_entry_dict(
                     item["path"],
@@ -2199,20 +2251,33 @@ class MediaHubBuilderTask(QRunnable):
                         if not res_ep or res_ep in seen_next_paths:
                             continue
                         p_info = self.backend.config_mgr.get_media_progress(res_ep)
-                        # Only include in Next Up if this target episode hasn't been started yet, but a previous episode in the show was watched
+                        # Only include in Next Up if this target episode/chapter hasn't been started yet, but a previous one was completed
                         if p_info.get("position", 0.0) <= 5.0 and not p_info.get("watched", False):
-                            ep_b, ep_v = self.backend._parse_episode_info(Path(res_ep).name)
-                            if ep_v is not None and ep_v > 1:
-                                if not _is_hidden_item(res_ep, 0.0, 0.0):
-                                    seen_next_paths.add(res_ep)
-                                    show_jf = self.backend.jf_bridge.get_cached_item(entry.path)
-                                    next_up_items.append(
-                                        self._build_entry_dict(
-                                            res_ep,
-                                            badge_text=f"NEXT • EP {ep_b.lstrip('0') or '1'}",
-                                            override_poster=show_jf.get("poster", "") if show_jf else ""
+                            if lib.get("mode") == "manga":
+                                ch_b, ch_key = self.backend._parse_chapter_info(Path(res_ep).name)
+                                if ch_key and ch_key != (0, 1.0) and ch_key != (999999.0, 999999.0):
+                                    if not _is_hidden_item(res_ep, 0.0, 0.0):
+                                        seen_next_paths.add(res_ep)
+                                        next_up_items.append(
+                                            self._build_entry_dict(
+                                                res_ep,
+                                                badge_text=f"NEXT • {ch_b}",
+                                                override_poster=self.backend._resolve_manga_poster_candidate(entry.path)
+                                            )
                                         )
-                                    )
+                            else:
+                                ep_b, ep_v = self.backend._parse_episode_info(Path(res_ep).name)
+                                if ep_v is not None and ep_v > 1:
+                                    if not _is_hidden_item(res_ep, 0.0, 0.0):
+                                        seen_next_paths.add(res_ep)
+                                        show_jf = self.backend.jf_bridge.get_cached_item(entry.path)
+                                        next_up_items.append(
+                                            self._build_entry_dict(
+                                                res_ep,
+                                                badge_text=f"NEXT • EP {ep_b.lstrip('0') or '1'}",
+                                                override_poster=show_jf.get("poster", "") if show_jf else ""
+                                            )
+                                        )
             except OSError:
                 pass
 
@@ -2223,9 +2288,12 @@ class MediaHubBuilderTask(QRunnable):
 
         for lib in libs:
             lp = lib.get("path", "")
-            is_movie_lib = (lib.get("mode") == "movies")
+            lib_mode = lib.get("mode", "series")
+            is_movie_lib = (lib_mode == "movies")
+            is_manga_lib = (lib_mode == "manga")
             if not lp or not os.path.isdir(lp):
                 continue
+            target_exts = MANGA_EXTS if is_manga_lib else VIDEO_EXTS
             try:
                 with os.scandir(lp) as it:
                     for show_entry in it:
@@ -2241,6 +2309,7 @@ class MediaHubBuilderTask(QRunnable):
                                 raw_recent_events.append({
                                     "ts": ts,
                                     "is_movie": True,
+                                    "is_manga": False,
                                     "show_path": show_entry.path,
                                     "show_name": mov_title,
                                     "poster": mov_poster,
@@ -2253,23 +2322,32 @@ class MediaHubBuilderTask(QRunnable):
                         if not show_entry.is_dir():
                             continue
 
-                        show_jf = self.backend.jf_bridge.get_cached_item(show_entry.path)
-                        poster_p = show_jf.get("poster", "") if show_jf else ""
-                        show_display = (show_jf.get("title") if show_jf else "") or show_entry.name
+                        if is_manga_lib:
+                            poster_p = self.backend._resolve_manga_poster_candidate(show_entry.path)
+                            show_display = show_entry.name
+                        else:
+                            show_jf = self.backend.jf_bridge.get_cached_item(show_entry.path)
+                            poster_p = show_jf.get("poster", "") if show_jf else ""
+                            show_display = (show_jf.get("title") if show_jf else "") or show_entry.name
 
                         try:
                             with os.scandir(show_entry.path) as sub_it:
                                 for sub_e in sub_it:
                                     if sub_e.name.startswith("."):
                                         continue
-                                    if sub_e.is_file() and Path(sub_e.name).suffix.lower() in VIDEO_EXTS:
+                                    if sub_e.is_file() and Path(sub_e.name).suffix.lower() in target_exts:
                                         st = sub_e.stat()
                                         ts = max(st.st_mtime, getattr(st, "st_birthtime", st.st_ctime))
                                         if (now_ts - ts) <= window_sec:
-                                            _, ep_v = self.backend._parse_episode_info(sub_e.name)
+                                            if is_manga_lib:
+                                                _, ch_t = self.backend._parse_chapter_info(sub_e.name)
+                                                ep_v = ch_t[1] if ch_t and ch_t[1] < 999999.0 else None
+                                            else:
+                                                _, ep_v = self.backend._parse_episode_info(sub_e.name)
                                             raw_recent_events.append({
                                                 "ts": ts,
                                                 "is_movie": False,
+                                                "is_manga": is_manga_lib,
                                                 "show_path": show_entry.path,
                                                 "show_name": show_display,
                                                 "poster": poster_p,
@@ -2277,7 +2355,7 @@ class MediaHubBuilderTask(QRunnable):
                                                 "file_name": sub_e.name,
                                                 "ep_val": ep_v
                                             })
-                                    elif sub_e.is_dir() and self.backend.jf_bridge.is_season_folder_name(sub_e.name):
+                                    elif not is_manga_lib and sub_e.is_dir() and self.backend.jf_bridge.is_season_folder_name(sub_e.name):
                                         try:
                                             with os.scandir(sub_e.path) as s_it:
                                                 for se in s_it:
@@ -2289,6 +2367,7 @@ class MediaHubBuilderTask(QRunnable):
                                                             raw_recent_events.append({
                                                                 "ts": ts,
                                                                 "is_movie": False,
+                                                                "is_manga": False,
                                                                 "show_path": show_entry.path,
                                                                 "show_name": show_display,
                                                                 "poster": poster_p,
@@ -2311,7 +2390,10 @@ class MediaHubBuilderTask(QRunnable):
         for lib in libs:
             lp = lib.get("path", "")
             lib_name = lib.get("name") or Path(lp).name or "Library"
-            is_movie_lib = (lib.get("mode") == "movies")
+            lib_mode = lib.get("mode", "series")
+            is_movie_lib = (lib_mode == "movies")
+            is_manga_lib = (lib_mode == "manga")
+            target_exts = MANGA_EXTS if is_manga_lib else VIDEO_EXTS
             if not lp or not os.path.isdir(lp):
                 continue
             row_id = f"lib_recent_{hashlib.md5(os.path.abspath(lp).encode('utf-8')).hexdigest()[:8]}"
@@ -2336,13 +2418,13 @@ class MediaHubBuilderTask(QRunnable):
                                     for sub_e in sub_it:
                                         if sub_e.name.startswith("."):
                                             continue
-                                        if sub_e.is_file() and Path(sub_e.name).suffix.lower() in VIDEO_EXTS:
+                                        if sub_e.is_file() and Path(sub_e.name).suffix.lower() in target_exts:
                                             sst = sub_e.stat()
                                             ts = max(sst.st_mtime, getattr(sst, "st_birthtime", sst.st_ctime))
                                             if ts >= latest_ep_ts or not latest_ep_file:
                                                 latest_ep_ts = max(latest_ep_ts, ts)
                                                 latest_ep_file = sub_e.path
-                                        elif sub_e.is_dir() and self.backend.jf_bridge.is_season_folder_name(sub_e.name):
+                                        elif not is_manga_lib and sub_e.is_dir() and self.backend.jf_bridge.is_season_folder_name(sub_e.name):
                                             with os.scandir(sub_e.path) as s_it:
                                                 for se in s_it:
                                                     if se.is_file() and not se.name.startswith(".") and Path(se.name).suffix.lower() in VIDEO_EXTS:
@@ -2353,6 +2435,8 @@ class MediaHubBuilderTask(QRunnable):
                                                             latest_ep_file = se.path
                             except OSError:
                                 pass
+                            if is_manga_lib and not latest_ep_file:
+                                continue
                             lib_events.append((latest_ep_ts, entry.path, False, latest_ep_file))
             except OSError:
                 pass
@@ -2363,19 +2447,29 @@ class MediaHubBuilderTask(QRunnable):
                 p_info = self.backend.config_mgr.get_media_progress(target_p) if not os.path.isdir(target_p) else {"progress": 0.0, "position": 0.0}
                 if _is_hidden_item(target_p, float(p_info.get("progress", 0.0)), float(p_info.get("position", 0.0))):
                     continue
-                show_jf = self.backend.jf_bridge.get_cached_item(target_p)
-                poster_p = show_jf.get("poster", "") if show_jf else ""
-                show_title = (show_jf.get("title") if show_jf else "") or (Path(target_p).stem if is_mov else ((show_jf.get("title") if show_jf else "") or Path(target_p).name))
-                if is_mov:
-                    badge_s = "MOVIE"
+                if is_manga_lib:
+                    poster_p = self.backend._resolve_manga_poster_candidate(target_p)
+                    show_title = Path(target_p).name
+                    if latest_file:
+                        ch_b, _ = self.backend._parse_chapter_info(Path(latest_file).name)
+                        badge_s = f"Latest {ch_b}" if ch_b else "MANGA"
+                    else:
+                        badge_s = "MANGA"
                     sub_d = lib_name
                 else:
-                    if latest_file:
-                        ep_b, _ = self.backend._parse_episode_info(Path(latest_file).name)
-                        badge_s = f"Latest EP {ep_b.lstrip('0') or '1'}" if ep_b else "SERIES"
+                    show_jf = self.backend.jf_bridge.get_cached_item(target_p)
+                    poster_p = show_jf.get("poster", "") if show_jf else ""
+                    show_title = (show_jf.get("title") if show_jf else "") or (Path(target_p).stem if is_mov else ((show_jf.get("title") if show_jf else "") or Path(target_p).name))
+                    if is_mov:
+                        badge_s = "MOVIE"
+                        sub_d = lib_name
                     else:
-                        badge_s = "SERIES"
-                    sub_d = lib_name
+                        if latest_file:
+                            ep_b, _ = self.backend._parse_episode_info(Path(latest_file).name)
+                            badge_s = f"Latest EP {ep_b.lstrip('0') or '1'}" if ep_b else "SERIES"
+                        else:
+                            badge_s = "SERIES"
+                        sub_d = lib_name
                 card = self._build_entry_dict(
                     target_p,
                     badge_text=badge_s,
@@ -2385,7 +2479,8 @@ class MediaHubBuilderTask(QRunnable):
                 card["display_title"] = show_title
                 card["subtitle"] = sub_d
                 card["show_path"] = target_p
-                card["is_movie_item"] = True
+                card["is_movie_item"] = not is_manga_lib
+                card["is_manga_item"] = is_manga_lib
                 card["is_recently_added_card"] = not is_mov
                 lib_cards.append(card)
 
@@ -2750,6 +2845,7 @@ class FileManagerBackend(QObject):
         self._ep_quick_details_cache = {}
         self._probing_ep_details = set()
         self._folder_summary_cache = {}
+        self._manga_first_chapter_to_work = {}
 
         self._cached_drives = []
         self._last_drives_ts = 0.0
@@ -2832,12 +2928,19 @@ class FileManagerBackend(QObject):
         self.mounts_watcher.fileChanged.connect(self._on_mounts_changed)
         self.mounts_watcher.directoryChanged.connect(self._on_mounts_changed)
 
+        self._aetherview_tracker_file = Path.home() / ".local" / "share" / "aetherview" / "library_tracker.json"
+        self._aetherview_tracker_mtime = 0.0
         self.progress_watcher = QFileSystemWatcher(self)
         if not self._launched_as_picker:
+            self._merge_aetherview_tracker_into_progress(force=True)
             if not self.config_mgr.progress_file.exists():
                 self.config_mgr.save_progress()
             self.progress_watcher.addPath(str(self.config_mgr.progress_file))
             self.progress_watcher.addPath(str(self.config_mgr.config_dir))
+            if self._aetherview_tracker_file.exists():
+                self.progress_watcher.addPath(str(self._aetherview_tracker_file))
+            if self._aetherview_tracker_file.parent.exists():
+                self.progress_watcher.addPath(str(self._aetherview_tracker_file.parent))
             if self.jf_bridge.cache_file.exists():
                 self.progress_watcher.addPath(str(self.jf_bridge.cache_file))
             if self._cache_sync_file.exists():
@@ -3124,6 +3227,14 @@ class FileManagerBackend(QObject):
             "sub_tag": "ar" if has_ar else ""
         }
         self.file_model.update_episode_quick_details(file_path, dur_str, size_str, has_ar)
+        if self._selected_item.get("path") == file_path and self._selected_item.get("is_manga"):
+            updated = dict(self._selected_item)
+            if dur_str:
+                updated["manga_pages"] = dur_str
+            if size_str and not updated.get("size"):
+                updated["size"] = size_str
+            self._selected_item = updated
+            self.selectedItemChanged.emit()
 
     @Slot(str)
     def requestEpisodeDetailedInfoAsync(self, file_path_str: str):
@@ -3139,7 +3250,46 @@ class FileManagerBackend(QObject):
             if not os.path.isfile(file_path_str):
                 self.signals.episodeQuickDetailsReady.emit(file_path_str, "", "", False)
                 return
+            p_obj = Path(file_path_str)
+            ext_low = p_obj.suffix.lower()
             p_info = self.config_mgr.get_media_progress(file_path_str)
+
+            # Fast manga page-count path (never call ffprobe on CBZ/PDF)
+            if ext_low in MANGA_EXTS:
+                total_pages = int(p_info.get("total_pages") or p_info.get("duration") or 0)
+                if total_pages <= 0:
+                    if ext_low == ".cbz":
+                        try:
+                            import zipfile
+                            with zipfile.ZipFile(file_path_str, "r") as zf:
+                                total_pages = sum(
+                                    1 for n in zf.namelist()
+                                    if not n.endswith("/")
+                                    and "__MACOSX" not in n
+                                    and not os.path.basename(n).startswith(".")
+                                    and os.path.splitext(n)[1].lower() in IMAGE_EXTS
+                                )
+                        except Exception:
+                            total_pages = 0
+                    elif ext_low == ".pdf" and shutil.which("pdfinfo"):
+                        try:
+                            pr = subprocess.run(["pdfinfo", file_path_str], capture_output=True, text=True, timeout=1.5)
+                            if pr.returncode == 0:
+                                for ln in pr.stdout.splitlines():
+                                    if ln.startswith("Pages:"):
+                                        total_pages = int(ln.split(":", 1)[1].strip())
+                                        break
+                        except Exception:
+                            total_pages = 0
+                dur_str = f"{total_pages} pages" if total_pages > 0 else ("CBZ" if ext_low == ".cbz" else "PDF")
+                size_str = ""
+                try:
+                    size_str = self._format_size(os.path.getsize(file_path_str))
+                except OSError:
+                    pass
+                self.signals.episodeQuickDetailsReady.emit(file_path_str, dur_str, size_str, False)
+                return
+
             dur = float(p_info.get("duration", 0.0) or 0.0)
             has_ar = False
 
@@ -3200,6 +3350,11 @@ class FileManagerBackend(QObject):
         self.folderMediaSummaryChanged.emit(folder_path, summary)
 
     def _resolve_folder_poster_candidate(self, target_dir_abs: str) -> str:
+        if self._get_media_library_mode(target_dir_abs) == "manga" or self.isMangaWorkFolder(target_dir_abs):
+            mp = self._resolve_manga_poster_candidate(target_dir_abs)
+            if mp:
+                return mp
+
         jf_meta = self.jf_bridge.get_cached_item(target_dir_abs) or {}
         p_cand = jf_meta.get("poster", "")
 
@@ -3340,6 +3495,99 @@ class FileManagerBackend(QObject):
         target_dir = os.path.abspath(folder_path_str) if folder_path_str else ""
         if not target_dir or not os.path.isdir(target_dir):
             return {}
+
+        is_manga_dir = (self._get_media_library_mode(target_dir) == "manga" or self.isMangaWorkFolder(target_dir))
+        if is_manga_dir:
+            resolved_poster = self._resolve_manga_poster_candidate(target_dir)
+            resume_ep_path = self._find_resume_episode_in_folder(target_dir)
+            resume_info = {}
+            if resume_ep_path and os.path.exists(resume_ep_path):
+                p_inf = self.config_mgr.get_media_progress(resume_ep_path)
+                pos = float(p_inf.get("position", 0.0) or 0.0)
+                dur = float(p_inf.get("total_pages") or p_inf.get("duration") or 0.0)
+                ratio = min(1.0, max(0.0, pos / dur)) if dur > 0 else 0.0
+                ch_badge, _ = self._parse_chapter_info(Path(resume_ep_path).name)
+                cur_pg = int(p_inf.get("page", max(0, int(pos) - 1))) + 1 if dur > 0 else int(pos)
+                time_s = f"P.{cur_pg}/{int(dur)}" if (pos > 0 and dur > 0) else (f"P.{cur_pg}" if pos > 0 else "")
+                resume_info = {
+                    "path": resume_ep_path,
+                    "name": Path(resume_ep_path).name,
+                    "ep_num": ch_badge.replace("Ch ", "").replace("#", "") or "1",
+                    "position": pos,
+                    "duration": dur,
+                    "time_str": time_s,
+                    "ratio": ratio,
+                    "is_resumable": pos > 0 and not p_inf.get("watched", False),
+                }
+
+            def _manga_summary_worker():
+                total_bytes = 0
+                chapter_count = 0
+                read_count = 0
+                try:
+                    with os.scandir(target_dir) as it:
+                        for e in it:
+                            if e.is_file() and not e.name.startswith(".") and Path(e.name).suffix.lower() in MANGA_EXTS:
+                                chapter_count += 1
+                                try:
+                                    total_bytes += e.stat().st_size
+                                except OSError:
+                                    pass
+                                pi = self.config_mgr.get_media_progress(e.path)
+                                if bool(pi.get("watched", False)):
+                                    read_count += 1
+                except OSError:
+                    pass
+                poster_now = self._resolve_manga_poster_candidate(target_dir)
+                res_summary = {
+                    "title": Path(target_dir).name,
+                    "path": target_dir,
+                    "episode_count": chapter_count,
+                    "read_count": read_count,
+                    "season_count": 0,
+                    "has_seasons": False,
+                    "total_size": self._format_size(total_bytes),
+                    "total_duration": f"{read_count}/{chapter_count} read" if chapter_count > 0 else "0 read",
+                    "year": "",
+                    "rating": "",
+                    "overview": "Local manga series — reading progress synced automatically with AetherView.",
+                    "poster": poster_now,
+                    "backdrop": poster_now,
+                    "resume": resume_info,
+                    "is_airing": False,
+                    "is_manga": True,
+                    "total_airing_eps": "",
+                }
+                self.signals.folderMediaSummaryReady.emit(target_dir, res_summary)
+
+            self._run_bg_task(_manga_summary_worker)
+            if target_dir in self._folder_summary_cache:
+                cached = dict(self._folder_summary_cache[target_dir])
+                cached["resume"] = resume_info
+                cached["is_manga"] = True
+                if resolved_poster:
+                    cached["poster"] = resolved_poster
+                    cached["backdrop"] = resolved_poster
+                return cached
+            return {
+                "title": Path(target_dir).name,
+                "path": target_dir,
+                "episode_count": 0,
+                "read_count": 0,
+                "season_count": 0,
+                "has_seasons": False,
+                "total_size": "Calculating...",
+                "total_duration": "…",
+                "year": "",
+                "rating": "",
+                "overview": "Local manga series — reading progress synced automatically with AetherView.",
+                "poster": resolved_poster,
+                "backdrop": resolved_poster,
+                "resume": resume_info,
+                "is_airing": False,
+                "is_manga": True,
+                "total_airing_eps": "",
+            }
 
         jf_meta = self.jf_bridge.get_cached_item(target_dir) or {}
         is_season = self.jf_bridge.is_season_folder_name(Path(target_dir).name)
@@ -4155,11 +4403,105 @@ class FileManagerBackend(QObject):
         if self.jf_bridge._get_cache_file_mtime() != self.jf_bridge._cache_file_mtime:
             self._shared_cache_reload_debounce.start()
 
+    def _merge_aetherview_tracker_into_progress(self, force: bool = False) -> bool:
+        """
+        Merges reading progress from AetherView's library_tracker.json into Find's media_progress.json
+        whenever AetherView's entry is newer or missing in Find. Uses an mtime guard for zero overhead.
+        """
+        tracker_path = getattr(self, "_aetherview_tracker_file", None)
+        if tracker_path is None:
+            tracker_path = Path.home() / ".local" / "share" / "aetherview" / "library_tracker.json"
+            self._aetherview_tracker_file = tracker_path
+        if not tracker_path.is_file():
+            return False
+        try:
+            st_mtime = tracker_path.stat().st_mtime
+        except OSError:
+            return False
+        if not force and st_mtime <= float(getattr(self, "_aetherview_tracker_mtime", 0.0) or 0.0):
+            return False
+        try:
+            with open(tracker_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return False
+        self._aetherview_tracker_mtime = st_mtime
+        folders = data.get("folders") if isinstance(data, dict) else None
+        if not isinstance(folders, dict):
+            return False
+
+        changed = False
+        for folder_info in folders.values():
+            if not isinstance(folder_info, dict):
+                continue
+            folder_path = str(folder_info.get("folder_path", "") or "")
+            if not folder_path:
+                continue
+            chapters = folder_info.get("chapters")
+            if not isinstance(chapters, dict):
+                continue
+            for ch_key, ch_info in chapters.items():
+                if not isinstance(ch_info, dict) or not ch_key:
+                    continue
+                full_path = os.path.abspath(os.path.join(folder_path, str(ch_key)))
+                page = int(ch_info.get("page", 0) or 0)
+                total_pages = int(ch_info.get("total_pages", 0) or 0)
+                completed = bool(ch_info.get("completed", False))
+                updated_at = float(ch_info.get("updated_at", 0) or 0)
+                existing = self.config_mgr._progress.get(full_path)
+                if not isinstance(existing, dict):
+                    existing_ts = -1.0
+                    existing_watched = False
+                    ext_sub = ""
+                else:
+                    existing_ts = float(existing.get("updated_at", 0) or 0)
+                    existing_watched = bool(existing.get("watched", False))
+                    ext_sub = str(existing.get("ext_sub", "") or "")
+
+                should_update = (
+                    existing is None
+                    or updated_at > existing_ts
+                    or (updated_at >= existing_ts and completed and not existing_watched)
+                )
+                if not should_update:
+                    continue
+
+                if total_pages > 0:
+                    pos = float(min(total_pages, page + 1))
+                    dur = float(total_pages)
+                    prog = 1.0 if completed else min(1.0, max(0.0, pos / dur))
+                else:
+                    pos = float(page + 1) if page > 0 else 0.0
+                    dur = float(existing.get("duration", 0.0) or 0.0) if isinstance(existing, dict) else 0.0
+                    prog = 1.0 if completed else (min(1.0, max(0.0, pos / dur)) if dur > 0 else 0.0)
+
+                self.config_mgr._progress[full_path] = {
+                    "position": round(pos, 2),
+                    "duration": round(dur, 2),
+                    "progress": round(prog, 4),
+                    "watched": completed,
+                    "page": page,
+                    "total_pages": total_pages,
+                    "ext_sub": ext_sub,
+                    "updated_at": round(updated_at, 2),
+                }
+                changed = True
+
+        if changed:
+            self._last_internal_progress_ts = time.time()
+            self.config_mgr.save_progress()
+        return changed
+
     def _on_progress_dir_changed_externally(self, _dir_path: str):
         p_str = str(self.config_mgr.progress_file)
         if os.path.exists(p_str) and p_str not in self.progress_watcher.files():
             self.progress_watcher.addPath(p_str)
             self._on_progress_file_changed_externally(p_str)
+        av_str = str(getattr(self, "_aetherview_tracker_file", ""))
+        if av_str and os.path.exists(av_str):
+            if av_str not in self.progress_watcher.files():
+                self.progress_watcher.addPath(av_str)
+            self._progress_reload_debounce.start()
         jf_str = str(self.jf_bridge.cache_file)
         if os.path.exists(jf_str) and jf_str not in self.progress_watcher.files():
             self.progress_watcher.addPath(jf_str)
@@ -4174,12 +4516,23 @@ class FileManagerBackend(QObject):
         if path_str == str(self._cache_sync_file) or path_str == str(self.jf_bridge.cache_file):
             self._check_external_shared_cache_change()
             return
+        if path_str == str(self.config_mgr.config_file):
+            self.config_mgr._load()
+            if str(self._current_path) == "favorites://":
+                self._load_favorites_directory()
+            elif str(self._current_path) == "mediahub://":
+                self.refreshMediaHub()
+            return
+        if path_str == str(getattr(self, "_aetherview_tracker_file", "")):
+            self._progress_reload_debounce.start()
+            return
         if (time.time() - getattr(self, "_last_internal_progress_ts", 0.0)) < 1.8:
             return
         self._progress_reload_debounce.start()
 
     def _apply_debounced_progress_reload(self):
         self.config_mgr.reload_progress_from_disk()
+        self._merge_aetherview_tracker_into_progress()
         if str(self._current_path) == "mediahub://":
             self.refreshMediaHub()
             return
@@ -4208,36 +4561,256 @@ class FileManagerBackend(QObject):
     # Media Library & Movie Folder Management + MPV Integration
     # ==========================================================================
 
-    def _check_path_in_media_library(self, path_str: str):
-        """Returns (is_in_library: bool, is_movie_folder: bool)."""
-        if path_str == "mediahub://":
-            return True, False
-        if not path_str or path_str in ("recent://", "trash://", "favorites://"):
-            return False, False
+    def _get_media_library_mode(self, path_str: str) -> str:
+        """Returns '', 'series', 'movies', or 'manga' for any path inside a registered media library."""
+        if not path_str or path_str in ("mediahub://", "recent://", "trash://", "favorites://"):
+            return ""
         try:
             norm_p = os.path.abspath(path_str)
         except Exception:
-            return False, False
+            return ""
 
         movie_dirs = set(self.config_mgr.get("movie_folders", []))
         for mf in movie_dirs:
             if norm_p == mf or norm_p.startswith(mf.rstrip(os.sep) + os.sep):
-                return True, True
+                return "movies"
 
         libs = self.config_mgr.get("media_libraries", [])
-        matched_lib = None
         for item in libs:
             lp = item.get("path", "") if isinstance(item, dict) else str(item)
             if not lp:
                 continue
-            if norm_p == lp or norm_p.startswith(lp.rstrip(os.sep) + os.sep):
-                matched_lib = item
-                break
+            lp_abs = os.path.abspath(lp)
+            if norm_p == lp_abs or norm_p.startswith(lp_abs.rstrip(os.sep) + os.sep):
+                mode = item.get("mode", "series") if isinstance(item, dict) else "series"
+                return mode if mode in ("series", "movies", "manga") else "series"
+        return ""
 
-        if matched_lib is not None:
-            is_movie = (matched_lib.get("mode") == "movies") if isinstance(matched_lib, dict) else False
-            return True, is_movie
-        return False, False
+    def _check_path_in_media_library(self, path_str: str):
+        """Returns (is_in_library: bool, is_movie_folder: bool)."""
+        if path_str == "mediahub://":
+            return True, False
+        mode = self._get_media_library_mode(path_str)
+        if not mode:
+            return False, False
+        return True, (mode == "movies")
+
+    @Property(bool, notify=mediaLibraryStateChanged)
+    def isMangaLibraryView(self) -> bool:
+        return self._get_media_library_mode(str(self._current_path)) == "manga"
+
+    @Slot(str, result=bool)
+    def isMangaFile(self, file_path_str: str) -> bool:
+        if not file_path_str:
+            return False
+        return Path(file_path_str).suffix.lower() in MANGA_EXTS
+
+    @Slot(str, result=bool)
+    def isMangaWorkFolder(self, folder_path_str: str) -> bool:
+        if not folder_path_str or not os.path.isdir(folder_path_str):
+            return False
+        norm_p = os.path.abspath(folder_path_str)
+        libs = self.config_mgr.get("media_libraries", [])
+        for item in libs:
+            if not isinstance(item, dict) or item.get("mode") != "manga":
+                continue
+            lp = item.get("path", "")
+            if not lp:
+                continue
+            lp_abs = os.path.abspath(lp)
+            # Strictly inside a manga root folder (not the root itself)
+            if norm_p != lp_abs and norm_p.startswith(lp_abs.rstrip(os.sep) + os.sep):
+                return True
+        return False
+
+    @Slot(str, result=bool)
+    def hasMangaCustomPoster(self, folder_path_str: str) -> bool:
+        return bool(self.config_mgr.get_manga_custom_poster(folder_path_str))
+
+    @Slot(str, str)
+    def setMangaCustomPoster(self, folder_path_str: str, image_path_str: str):
+        if not folder_path_str or not image_path_str:
+            return
+        if not os.path.isdir(folder_path_str) or not os.path.isfile(image_path_str):
+            return
+        norm_dir = os.path.abspath(folder_path_str)
+        try:
+            posters_dir = self.config_mgr.cache_dir / "manga_posters"
+            posters_dir.mkdir(parents=True, exist_ok=True)
+            key = hashlib.md5(norm_dir.encode("utf-8")).hexdigest()
+            dst = posters_dir / f"{key}.jpg"
+            from PIL import Image
+            with Image.open(image_path_str) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((720, 1080), Image.Resampling.LANCZOS)
+                rgb.save(str(dst), "JPEG", quality=92, optimize=True)
+            self.config_mgr.set_manga_custom_poster(norm_dir, str(dst))
+            self._folder_summary_cache.pop(norm_dir, None)
+            self.file_model.update_jellyfin_metadata(norm_dir, "", "", poster_path=str(dst))
+            self.media_hub_model.update_jellyfin_in_place(norm_dir, {"poster": str(dst)})
+            self.mediaLibraryStateChanged.emit()
+            self.toastMessage.emit(f"🖼️ Updated poster for '{Path(norm_dir).name}'")
+            if str(self._current_path) == "mediahub://":
+                self.refreshMediaHub()
+            elif os.path.abspath(str(self._current_path)) == norm_dir:
+                self.getFolderMediaSummary(norm_dir)
+        except Exception as exc:
+            self.toastMessage.emit(f"⚠️ Failed to set poster: {exc}")
+
+    @Slot(str)
+    def resetMangaCustomPoster(self, folder_path_str: str):
+        if not folder_path_str:
+            return
+        norm_dir = os.path.abspath(folder_path_str)
+        old_poster = self.config_mgr.clear_manga_custom_poster(norm_dir)
+        if old_poster and os.path.isfile(old_poster) and "manga_posters" in old_poster:
+            try:
+                os.unlink(old_poster)
+            except OSError:
+                pass
+        self._folder_summary_cache.pop(norm_dir, None)
+        fallback = self._resolve_manga_poster_candidate(norm_dir)
+        self.file_model.update_jellyfin_metadata(norm_dir, "", "", poster_path=fallback)
+        self.media_hub_model.update_jellyfin_in_place(norm_dir, {"poster": fallback})
+        self.mediaLibraryStateChanged.emit()
+        self.toastMessage.emit(f"↺ Reset poster for '{Path(norm_dir).name}' to Chapter 1")
+        if str(self._current_path) == "mediahub://":
+            self.refreshMediaHub()
+        elif os.path.abspath(str(self._current_path)) == norm_dir:
+            self.getFolderMediaSummary(norm_dir)
+
+    def _find_aetherview_binary(self) -> str:
+        cands = [
+            shutil.which("aetherview"),
+            "/home/march/.local/bin/aetherview",
+            str(Path.home() / ".local" / "bin" / "aetherview"),
+        ]
+        for c in cands:
+            if c and os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+        return ""
+
+    def _launch_in_aetherview(self, target_path: str):
+        bin_p = self._find_aetherview_binary()
+        if not bin_p:
+            self.toastMessage.emit("⚠️ AetherView binary not found at ~/.local/bin/aetherview")
+            return
+        cmd = [bin_p]
+        if self._anonymous_mode:
+            cmd.append("--anonymous")
+        cmd.append(os.path.abspath(target_path))
+        try:
+            subprocess.Popen(
+                cmd,
+                start_new_session=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            self.toastMessage.emit(f"⚠️ Failed to launch AetherView: {exc}")
+
+    @Slot(str)
+    def openInAetherView(self, path_str: str):
+        if path_str and os.path.exists(path_str):
+            self._launch_in_aetherview(path_str)
+
+    def _sync_manga_progress_to_aetherview(self, chapter_path: str, page: int, total_pages: int, completed: bool, updated_at: float):
+        """Atomically mirrors a manga chapter's read/unread state into AetherView's library_tracker.json."""
+        try:
+            xdg_data = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+            tracker_path = Path(xdg_data) / "aetherview" / "library_tracker.json"
+            tracker_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = tracker_path.with_suffix(".json.lock")
+            import fcntl
+            with open(lock_path, "w", encoding="utf-8") as lf:
+                fcntl.flock(lf, fcntl.LOCK_EX)
+                try:
+                    data = {"folders": {}}
+                    if tracker_path.exists():
+                        with open(tracker_path, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                            if isinstance(loaded, dict):
+                                data = loaded
+                    folders = data.setdefault("folders", {})
+                    abs_ch = os.path.realpath(chapter_path)
+                    folder_key = os.path.dirname(abs_ch)
+                    ch_key = os.path.basename(abs_ch)
+                    folder_entry = folders.get(folder_key)
+                    if not isinstance(folder_entry, dict):
+                        folder_entry = {
+                            "folder_path": folder_key,
+                            "display_name": os.path.basename(folder_key),
+                            "tracked": True,
+                            "pinned": False,
+                            "last_chapter_key": ch_key,
+                            "last_chapter_title": Path(ch_key).stem,
+                            "last_page": int(page),
+                            "last_total_pages": int(total_pages),
+                            "cached_total_chapters": 0,
+                            "saved_zoom": None,
+                            "updated_at": int(round(updated_at)),
+                            "chapters": {},
+                        }
+                        folders[folder_key] = folder_entry
+                    chapters = folder_entry.setdefault("chapters", {})
+                    prev_ch = chapters.get(ch_key) if isinstance(chapters.get(ch_key), dict) else {}
+                    chapters[ch_key] = {
+                        "page": int(page if page >= 0 else prev_ch.get("page", 0)),
+                        "total_pages": int(total_pages if total_pages > 0 else prev_ch.get("total_pages", 0)),
+                        "completed": bool(completed),
+                        "updated_at": int(round(updated_at)),
+                    }
+                    folder_entry["tracked"] = True
+                    folder_entry["updated_at"] = max(int(folder_entry.get("updated_at", 0) or 0), int(round(updated_at)))
+                    tmp = tracker_path.with_suffix(".json.tmp")
+                    with open(tmp, "w", encoding="utf-8") as wf:
+                        json.dump(data, wf, indent=2, ensure_ascii=False)
+                        wf.flush()
+                        os.fsync(wf.fileno())
+                    os.replace(tmp, tracker_path)
+                finally:
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+        except Exception:
+            pass
+
+    @Slot(str, str)
+    def addMediaLibrary(self, folder_path: str, mode: str = "series"):
+        if not folder_path:
+            return
+        norm_p = os.path.abspath(os.path.expanduser(folder_path))
+        if not os.path.isdir(norm_p):
+            return
+        valid_mode = mode if mode in ("series", "movies", "manga") else "series"
+        libs = self.getMediaLibraries()
+        for entry in libs:
+            if entry["path"] == norm_p:
+                entry["mode"] = valid_mode
+                self.config_mgr.set("media_libraries", libs)
+                self.mediaLibraryStateChanged.emit()
+                self.mediaHubConfigChanged.emit()
+                self.refresh()
+                return
+        libs.append({
+            "name": Path(norm_p).name or norm_p,
+            "path": norm_p,
+            "mode": valid_mode
+        })
+        self.config_mgr.set("media_libraries", libs)
+        self.mediaLibraryStateChanged.emit()
+        self.mediaHubConfigChanged.emit()
+        self.refresh()
+
+    @Slot(str, str)
+    def setMediaLibraryMode(self, folder_path: str, mode: str):
+        valid_mode = mode if mode in ("series", "movies", "manga") else "series"
+        libs = self.getMediaLibraries()
+        for entry in libs:
+            if entry["path"] == folder_path:
+                entry["mode"] = valid_mode
+        self.config_mgr.set("media_libraries", libs)
+        self.mediaLibraryStateChanged.emit()
+        self.mediaHubConfigChanged.emit()
+        self.refresh()
 
     @Property(bool, notify=mediaLibraryStateChanged)
     def isMediaLibraryView(self):
@@ -4410,6 +4983,7 @@ class FileManagerBackend(QObject):
     @Slot()
     @Slot(bool)
     def refreshMediaHub(self, force_poster_sync: bool = False):
+        self._merge_aetherview_tracker_into_progress()
         if self._media_hub_build_in_flight:
             self._media_hub_rebuild_pending = True
             return
@@ -4495,32 +5069,6 @@ class FileManagerBackend(QObject):
                 out.append({"name": Path(item).name or item, "path": item, "mode": "series"})
         return out
 
-    @Slot(str, str)
-    def addMediaLibrary(self, folder_path: str, mode: str = "series"):
-        if not folder_path:
-            return
-        norm_p = os.path.abspath(os.path.expanduser(folder_path))
-        if not os.path.isdir(norm_p):
-            return
-        libs = self.getMediaLibraries()
-        for entry in libs:
-            if entry["path"] == norm_p:
-                entry["mode"] = mode if mode in ("series", "movies") else "series"
-                self.config_mgr.set("media_libraries", libs)
-                self.mediaLibraryStateChanged.emit()
-                self.mediaHubConfigChanged.emit()
-                self.refresh()
-                return
-        libs.append({
-            "name": Path(norm_p).name or norm_p,
-            "path": norm_p,
-            "mode": mode if mode in ("series", "movies") else "series"
-        })
-        self.config_mgr.set("media_libraries", libs)
-        self.mediaLibraryStateChanged.emit()
-        self.mediaHubConfigChanged.emit()
-        self.refresh()
-
     @Slot(str)
     def removeMediaLibrary(self, folder_path: str):
         norm_p = os.path.abspath(os.path.expanduser(folder_path)) if folder_path else ""
@@ -4528,16 +5076,6 @@ class FileManagerBackend(QObject):
         self.config_mgr.set("media_libraries", libs)
         self.mediaLibraryStateChanged.emit()
         self.mediaHubConfigChanged.emit()
-        self.refresh()
-
-    @Slot(str, str)
-    def setMediaLibraryMode(self, folder_path: str, mode: str):
-        libs = self.getMediaLibraries()
-        for entry in libs:
-            if entry["path"] == folder_path:
-                entry["mode"] = mode if mode in ("series", "movies") else "series"
-        self.config_mgr.set("media_libraries", libs)
-        self.mediaLibraryStateChanged.emit()
         self.refresh()
 
     @Slot(str, result=bool)
@@ -4579,12 +5117,23 @@ class FileManagerBackend(QObject):
             if not fp or not os.path.exists(fp) or os.path.isdir(fp):
                 continue
             cur = self.config_mgr.get_media_progress(fp)
-            dur = cur.get("duration", 100.0) or 100.0
-            pos = 0.0
+            is_manga = Path(fp).suffix.lower() in MANGA_EXTS
+            dur = float(cur.get("total_pages") or cur.get("duration") or (1.0 if is_manga else 100.0))
+            pos = dur if (is_manga and watched) else 0.0
             updated = self.config_mgr.set_media_progress(fp, pos, dur, watched=watched, updated_at=now_ts)
-            self.jf_bridge.update_local_cached_progress(fp, pos, dur, watched)
+            if is_manga:
+                if not self._anonymous_mode:
+                    self._sync_manga_progress_to_aetherview(
+                        fp,
+                        int(cur.get("page", 0) or 0),
+                        int(cur.get("total_pages", 0) or 0),
+                        bool(watched),
+                        now_ts,
+                    )
+            else:
+                self.jf_bridge.update_local_cached_progress(fp, pos, dur, watched)
             self.file_model.update_media_progress(fp, updated["progress"], updated["watched"])
-            if not self._anonymous_mode:
+            if not is_manga and not self._anonymous_mode:
                 self.jf_bridge.mark_watched_async(fp, watched, QThreadPool.globalInstance())
 
         for fp in targets:
@@ -6065,8 +6614,18 @@ class FileManagerBackend(QObject):
         self.file_model.update_thumbnail(file_path, thumb_path)
         self.media_hub_model.update_thumbnail_in_place(file_path, thumb_path)
         if self._selected_item.get("path") == file_path:
-            self._selected_item["thumb"] = thumb_path
+            updated = dict(self._selected_item)
+            updated["thumb"] = thumb_path
+            self._selected_item = updated
             self.selectedItemChanged.emit()
+        # Mirror Chapter 1 thumbnail as the manga work folder's poster when no custom poster is set
+        work_dir = self._manga_first_chapter_to_work.pop(os.path.abspath(file_path), None) or self._manga_first_chapter_to_work.pop(file_path, None)
+        if work_dir and not self.config_mgr.get_manga_custom_poster(work_dir):
+            self.file_model.update_jellyfin_metadata(work_dir, "", "", poster_path=thumb_path)
+            self.media_hub_model.update_jellyfin_in_place(work_dir, {"poster": thumb_path})
+            self._folder_summary_cache.pop(os.path.abspath(work_dir), None)
+            if os.path.abspath(str(self._current_path)) == os.path.abspath(work_dir):
+                self.getFolderMediaSummary(work_dir)
 
     def _on_folder_preview_ready(self, folder_path, previews):
         self.file_model.update_folder_previews(folder_path, previews)
@@ -6429,6 +6988,10 @@ class FileManagerBackend(QObject):
         self.breadcrumbsChanged.emit()
         self.mediaLibraryStateChanged.emit()
         self._apply_saved_view_for_path("favorites://", default_view_override="details")
+        try:
+            self.config_mgr._load()
+        except Exception:
+            pass
 
         raw_favs = list(self.config_mgr.get("favorites", []) or [])
 
@@ -6606,6 +7169,7 @@ class FileManagerBackend(QObject):
             self._is_loading_directory = True
             self.isLoadingDirectoryChanged.emit()
 
+        lib_mode = self._get_media_library_mode(target_resolved)
         task = DirectoryLoaderTask(
             target_resolved,
             self._show_hidden,
@@ -6620,7 +7184,8 @@ class FileManagerBackend(QObject):
             self.thumb_mgr,
             self._folder_size_cache,
             self.signals,
-            mediahub_only_videos=self._launched_as_mediahub
+            mediahub_only_videos=self._launched_as_mediahub,
+            lib_mode=lib_mode
         )
         self.dir_pool.start(task)
 
@@ -6720,6 +7285,147 @@ class FileManagerBackend(QObject):
 
         return None, None
 
+    def _parse_chapter_info(self, filename: str):
+        """
+        Smart manga chapter parser supporting English & Arabic prefixes (`Ch`, `Chapter`, `الفصل`,
+        `فصل`, `شابتر`, `Vol`, `المجلد`), Arabic-Indic/Persian digits, and fractional chapters (`10.5`).
+        Returns (badge_str: str, sort_tuple: (vol_float, ch_float)).
+        """
+        stem = Path(filename).stem
+        # Normalize Arabic-Indic & Persian digits to ASCII
+        trans = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+        norm = stem.translate(trans)
+
+        vol_val = 0.0
+        ch_val = None
+        ch_str = ""
+
+        vol_m = re.search(
+            r'(?<![A-Za-z])(?:vol(?:ume)?|tome|book|v|المجلد|مجلد)[\s\._\-\#:]*(\d+(?:\.\d+)?)',
+            norm,
+            flags=re.I,
+        )
+        norm_for_ch = norm
+        if vol_m:
+            try:
+                vol_val = float(vol_m.group(1))
+                norm_for_ch = norm[:vol_m.start()] + " " + norm[vol_m.end():]
+            except ValueError:
+                vol_val = 0.0
+
+        ch_m = re.search(
+            r'(?<![A-Za-z])(?:ch(?:ap(?:ter)?)?|ep(?:isode)?|part|pt|c|الفصل|فصل|شابتر|\#)[\s\._\-]*(\d+(?:\.\d+)?)',
+            norm_for_ch,
+            flags=re.I,
+        )
+        if ch_m:
+            ch_str = ch_m.group(1)
+            try:
+                ch_val = float(ch_str)
+            except ValueError:
+                ch_val = None
+        else:
+            # Strip technical years/tags in parentheses/brackets and grab remaining number
+            cleaned = re.sub(r'\([^\)]*\)|\[[^\]]*\]', ' ', norm_for_ch)
+            nums = re.findall(r'(\d+(?:\.\d+)?)', cleaned)
+            if nums:
+                ch_str = nums[-1]
+                try:
+                    ch_val = float(ch_str)
+                except ValueError:
+                    ch_val = None
+
+        if ch_val is not None:
+            fmt_ch = str(int(ch_val)) if float(ch_val).is_integer() else ch_str.lstrip("0") or ch_str
+            if vol_val > 0:
+                fmt_v = str(int(vol_val)) if float(vol_val).is_integer() else str(vol_val)
+                return f"V{fmt_v} · {fmt_ch}", (vol_val, ch_val)
+            return f"#{fmt_ch}", (0.0, ch_val)
+        if vol_val > 0:
+            fmt_v = str(int(vol_val)) if float(vol_val).is_integer() else str(vol_val)
+            return f"Vol {fmt_v}", (vol_val, 0.0)
+        return "CH", (999999.0, 999999.0)
+
+    def _format_manga_display_title(self, filename: str, fallback_idx: int = 0) -> str:
+        """
+        Formats clean English display labels (e.g. `Chapter 1`, `Chapter 61.5`, `Vol 2 · Chapter 5`)
+        after sorting while keeping the raw filename intact for disk operations & Details panel.
+        """
+        _, (vol_val, ch_val) = self._parse_chapter_info(filename)
+        if ch_val < 999999.0:
+            fmt_ch = str(int(ch_val)) if float(ch_val).is_integer() else str(ch_val)
+            if 0 < vol_val < 999999.0:
+                fmt_v = str(int(vol_val)) if float(vol_val).is_integer() else str(vol_val)
+                if ch_val > 0:
+                    return f"Vol {fmt_v} · Chapter {fmt_ch}"
+                return f"Volume {fmt_v}"
+            return f"Chapter {fmt_ch}"
+        if 0 < vol_val < 999999.0:
+            fmt_v = str(int(vol_val)) if float(vol_val).is_integer() else str(vol_val)
+            return f"Volume {fmt_v}"
+        if fallback_idx > 0:
+            return f"Chapter {fallback_idx}"
+        return Path(filename).stem
+
+    def _is_predominantly_manga_folder(self, entries: list) -> bool:
+        relevant_total = 0
+        manga_count = 0
+        for e in entries:
+            if e.get("is_dir"):
+                relevant_total += 1
+            else:
+                ext = Path(e.get("name", "")).suffix.lower()
+                if ext in IMAGE_EXTS:
+                    continue
+                relevant_total += 1
+                if ext in MANGA_EXTS:
+                    manga_count += 1
+        if relevant_total == 0 or manga_count == 0:
+            return False
+        return (manga_count / relevant_total) >= 0.80
+
+    def _find_first_manga_chapter(self, folder_path: str) -> str:
+        if not folder_path or not os.path.isdir(folder_path):
+            return ""
+        chapters = []
+        try:
+            with os.scandir(folder_path) as it:
+                for entry in it:
+                    if entry.is_file(follow_symlinks=True) and not entry.name.startswith("."):
+                        if Path(entry.name).suffix.lower() in MANGA_EXTS:
+                            _, sort_k = self._parse_chapter_info(entry.name)
+                            chapters.append((sort_k, entry.name.lower(), entry.path))
+        except OSError:
+            return ""
+        if not chapters:
+            return ""
+        chapters.sort(key=lambda x: (x[0], x[1]))
+        return chapters[0][2]
+
+    def _resolve_manga_poster_candidate(self, folder_path: str, request_if_missing: bool = True) -> str:
+        if not folder_path or not os.path.isdir(folder_path):
+            return ""
+        norm_dir = os.path.abspath(folder_path)
+        # 1. User-chosen custom poster
+        custom = self.config_mgr.get_manga_custom_poster(norm_dir)
+        if custom:
+            return custom
+        # 2. Local poster/cover/folder image inside the work directory
+        for img_name in ("poster.jpg", "poster.png", "poster.webp", "cover.jpg", "cover.png", "cover.webp", "folder.jpg", "folder.png"):
+            fp = os.path.join(norm_dir, img_name)
+            if os.path.isfile(fp):
+                return fp
+        # 3. First page of the first chapter in the folder
+        first_ch = self._find_first_manga_chapter(norm_dir)
+        if first_ch:
+            existing = self.thumb_mgr.get_existing_thumbnail(first_ch)
+            if existing:
+                return existing
+            if request_if_missing:
+                self._manga_first_chapter_to_work[os.path.abspath(first_ch)] = norm_dir
+                self.thumb_mgr.request_thumbnail(first_ch, is_high_priority=True)
+        return ""
+
     def _is_predominantly_video_folder(self, entries: list) -> bool:
         """
         Returns True ONLY if the current folder's items (ignoring subtitle & font files)
@@ -6755,7 +7461,56 @@ class FileManagerBackend(QObject):
             e["season_num"] = -1
 
         in_lib, is_movie = self._check_path_in_media_library(path_loaded)
-        is_episode_folder = (in_lib and not is_movie and self._is_predominantly_video_folder(entries))
+        lib_mode = self._get_media_library_mode(path_loaded)
+        is_manga_lib = (lib_mode == "manga")
+        is_manga_chapter_folder = (is_manga_lib and self._is_predominantly_manga_folder(entries))
+        is_episode_folder = (in_lib and not is_movie and not is_manga_lib and self._is_predominantly_video_folder(entries))
+
+        # When inside a manga chapter folder, sort ascending by chapter number locally!
+        if is_manga_chapter_folder or is_manga_lib:
+            self._merge_aetherview_tracker_into_progress()
+        if is_manga_chapter_folder:
+            exact_fv = self.config_mgr.get_folder_view(path_loaded)
+            if not exact_fv or exact_fv.get("cascade", False):
+                if self._sort_by != "name":
+                    self._sort_by = "name"
+                    self.sortByChanged.emit()
+                if not self._sort_ascending:
+                    self._sort_ascending = True
+                    self.sortOrderChanged.emit()
+            for e in entries:
+                if not e["is_dir"] and Path(e["name"]).suffix.lower() in MANGA_EXTS:
+                    ch_badge, ch_sort = self._parse_chapter_info(e["name"])
+                    e["episode_num"] = ch_badge
+                    e["_ep_sort"] = ch_sort
+                    e["is_manga_item"] = True
+                    p_info = self.config_mgr.get_media_progress(e["path"])
+                    e["progress"] = round(float(p_info.get("progress", 0.0) or 0.0), 4)
+                    e["is_watched"] = bool(p_info.get("watched", False))
+                elif e["is_dir"]:
+                    e["is_manga_item"] = True
+                    e["poster"] = self._resolve_manga_poster_candidate(e["path"])
+            def _manga_nat_key(txt: str):
+                return [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', txt)]
+            pinned_dirs = [e for e in entries if e["is_dir"] and e.get("is_pinned")]
+            unpinned_dirs = [e for e in entries if e["is_dir"] and not e.get("is_pinned")]
+            pinned_files = [e for e in entries if not e["is_dir"] and e.get("is_pinned")]
+            unpinned_files = [e for e in entries if not e["is_dir"] and not e.get("is_pinned")]
+            unpinned_files.sort(key=lambda x: (x.get("_ep_sort", (999999.0, 999999.0)), _manga_nat_key(x["name"])), reverse=(not self._sort_ascending))
+            ordered_files = pinned_files + unpinned_files
+            for idx_ch, e in enumerate(ordered_files, start=1):
+                if not e["is_dir"] and Path(e["name"]).suffix.lower() in MANGA_EXTS:
+                    e["episode_title"] = self._format_manga_display_title(e["name"], fallback_idx=idx_ch)
+            entries[:] = pinned_dirs + pinned_files + unpinned_dirs + unpinned_files
+            for e in entries:
+                e.pop("_ep_sort", None)
+        elif is_manga_lib:
+            # Manga root folder: resolve each work folder's poster (custom or Ch. 1 page 1)
+            for e in entries:
+                if e["is_dir"]:
+                    e["is_manga_item"] = True
+                    e["poster"] = self._resolve_manga_poster_candidate(e["path"])
+            self._sort_entries(entries)
 
         # When the current directory is an episode folder (>= 90% videos),
         # ignore inherited parent folder sort (like Date Modified on the root Anime folder)
@@ -6771,7 +7526,7 @@ class FileManagerBackend(QObject):
                     self._sort_ascending = True
                     self.sortOrderChanged.emit()
 
-        if in_lib:
+        if in_lib and not is_manga_lib:
             unprobed_hdr = []
             for e in entries:
                 if not e["is_dir"] and Path(e["name"]).suffix.lower() in VIDEO_EXTS:
@@ -6889,7 +7644,9 @@ class FileManagerBackend(QObject):
             if self.jf_bridge.is_enabled:
                 jf_task = JellyfinFolderSyncTask(self.jf_bridge, path_loaded, [e for e in entries if not e.get("is_missing_episode")], self.jf_signals)
                 self.thread_pool.start(jf_task)
-        else:
+        if is_manga_lib:
+            pass
+        elif not in_lib:
             self._sort_entries(entries)
 
         # Build Seasons list (only seasons that have >= 1 episode; show selector only if > 1 season exists)
@@ -7865,6 +8622,8 @@ class FileManagerBackend(QObject):
                     self.openWithApp(str(path), custom_cmd)
                 elif path.suffix.lower() in VIDEO_EXTS and shutil.which("mpv"):
                     self._launch_in_mpv_with_tracking(str(path), hdr_mode=None)
+                elif path.suffix.lower() in MANGA_EXTS and self._find_aetherview_binary():
+                    self._launch_in_aetherview(str(path))
                 elif self.isArchiveFile(str(path)):
                     self.inspectArchiveContents(str(path), "")
                 elif self.isExecutableFile(str(path)):
@@ -9464,6 +10223,19 @@ class FileManagerBackend(QObject):
         preview_text = ""
         is_image = False
         is_video = False
+        is_manga = False
+        is_manga_work = False
+        manga_series = ""
+        manga_chapter = ""
+        manga_pages = ""
+        manga_format = ""
+        manga_status = ""
+        manga_chapters_str = ""
+        manga_resume_str = ""
+        manga_poster = ""
+        item_progress = 0.0
+        item_is_watched = False
+        manga_ep_title = ""
         p = Path(path)
         thumb = ""
         folder_previews = []
@@ -9488,6 +10260,41 @@ class FileManagerBackend(QObject):
                             saved_prog = self.config_mgr.get_media_progress(path)
                             task = MediaInfoTask(path, saved_prog.get("ext_sub", ""), self.signals)
                             self.thread_pool.start(task)
+                    elif suffix in MANGA_EXTS:
+                        is_manga = True
+                        manga_format = "CBZ Archive" if suffix == ".cbz" else "PDF Document"
+                        manga_series = p.parent.name
+                        row_ent = self.file_model.get_entry_at(row_idx) if row_idx >= 0 else None
+                        manga_ep_title = (row_ent.get("episode_title") if row_ent else "") or self._format_manga_display_title(name)
+                        ch_badge, _ = self._parse_chapter_info(name)
+                        manga_chapter = manga_ep_title or ch_badge
+                        thumb = self.thumb_mgr.get_existing_thumbnail(path)
+                        if not thumb:
+                            self.thumb_mgr.request_thumbnail(path, is_high_priority=True)
+                        saved_prog = self.config_mgr.get_media_progress(path)
+                        item_is_watched = bool(saved_prog.get("watched", False))
+                        item_progress = float(saved_prog.get("progress", 0.0) or 0.0)
+                        tot_pg = int(saved_prog.get("total_pages") or saved_prog.get("duration") or 0)
+                        cur_pg = int(saved_prog.get("page", 0) or 0)
+                        if tot_pg > 0:
+                            manga_pages = f"{tot_pg} pages"
+                        else:
+                            qd_cached = self._ep_quick_details_cache.get(path)
+                            if qd_cached and qd_cached.get("duration_str"):
+                                manga_pages = str(qd_cached.get("duration_str"))
+                            else:
+                                manga_pages = "…"
+                                self.requestEpisodeDetailedInfoAsync(path)
+                        if item_is_watched:
+                            manga_status = "Read"
+                        elif item_progress > 0:
+                            pct_i = int(round(item_progress * 100))
+                            if tot_pg > 0:
+                                manga_status = f"Reading · {pct_i}% (P.{min(tot_pg, cur_pg + 1)}/{tot_pg})"
+                            else:
+                                manga_status = f"Reading · {pct_i}%"
+                        else:
+                            manga_status = "Unread"
                     elif st.st_size <= 64 * 1024:
                         target_txt_p = str(p)
                         def _read_txt_async(tp=target_txt_p):
@@ -9502,6 +10309,32 @@ class FileManagerBackend(QObject):
             except Exception:
                 pass
         elif is_dir and p.exists():
+            if self.isMangaWorkFolder(path):
+                is_manga_work = True
+                manga_series = name
+                manga_ep_title = name
+                manga_poster = self._resolve_manga_poster_candidate(path)
+                total_ch = 0
+                read_ch = 0
+                try:
+                    with os.scandir(path) as it:
+                        for ent_d in it:
+                            if ent_d.is_file() and not ent_d.name.startswith(".") and Path(ent_d.name).suffix.lower() in MANGA_EXTS:
+                                total_ch += 1
+                                pi = self.config_mgr.get_media_progress(ent_d.path)
+                                if bool(pi.get("watched", False)):
+                                    read_ch += 1
+                except OSError:
+                    pass
+                manga_chapters_str = f"{read_ch} / {total_ch} read" if total_ch > 0 else "0 chapters"
+                item_progress = (read_ch / total_ch) if total_ch > 0 else 0.0
+                item_is_watched = (total_ch > 0 and read_ch >= total_ch)
+                manga_status = "Completed" if item_is_watched else (f"In Progress ({int(round(item_progress * 100))}%)" if read_ch > 0 else "Not Started")
+                res_info = self.getResumeFolderInfo(path)
+                if res_info and res_info.get("has_resume"):
+                    ep_lbl = res_info.get("ep_num", "")
+                    t_lbl = res_info.get("time_str", "")
+                    manga_resume_str = f"{ep_lbl} ({t_lbl})" if t_lbl else ep_lbl
             folder_previews = self.thumb_mgr.get_cached_folder_preview(str(p))
             if not folder_previews:
                 self.thumb_mgr.request_folder_preview(str(p), self._show_hidden)
@@ -9569,12 +10402,23 @@ class FileManagerBackend(QObject):
             "preview_text": preview_text,
             "is_image": is_image,
             "is_video": is_video,
+            "is_manga": is_manga,
+            "is_manga_work": is_manga_work,
+            "manga_series": manga_series,
+            "manga_chapter": manga_chapter,
+            "manga_pages": manga_pages,
+            "manga_format": manga_format,
+            "manga_status": manga_status,
+            "manga_chapters_str": manga_chapters_str,
+            "manga_resume_str": manga_resume_str,
+            "progress": round(item_progress, 4),
+            "is_watched": item_is_watched,
             "thumb": thumb,
             "folder_previews": folder_previews,
-            "episode_title": jf_cached.get("title", ""),
+            "episode_title": manga_ep_title or jf_cached.get("title", ""),
             "overview": jf_cached.get("overview", ""),
             "rating": str(jf_cached.get("rating", "")) if jf_cached.get("rating") else "",
-            "poster": jf_cached.get("poster", ""),
+            "poster": manga_poster or jf_cached.get("poster", ""),
             "resolution": cached_mi.get("resolution", placeholder),
             "codec": cached_mi.get("codec", placeholder),
             "bit_depth": cached_mi.get("bit_depth", placeholder),
@@ -10786,13 +11630,49 @@ class FileManagerBackend(QObject):
 
     def _find_resume_episode_in_folder(self, folder_path_str: str) -> str:
         """
-        Finds the exact episode to resume inside an anime/series folder (or its Season subfolders).
-        - If an episode is partially watched (position > 5s and not watched), resumes it immediately.
-        - Otherwise, picks the first unwatched episode right after the highest watched episode.
-        - If none are watched yet, picks Episode 1.
+        Finds the exact episode or manga chapter to resume inside a folder (or its Season subfolders).
+        - If an item is partially watched/read, resumes it immediately.
+        - Otherwise, picks the first unwatched/unread item right after the highest completed item.
+        - If none are completed yet, picks the first item.
         """
         if not folder_path_str or not os.path.isdir(folder_path_str):
             return ""
+
+        lib_mode = self._get_media_library_mode(folder_path_str)
+        is_manga_folder = (lib_mode == "manga")
+
+        if is_manga_folder:
+            manga_entries = []
+            try:
+                with os.scandir(folder_path_str) as it:
+                    for entry in it:
+                        if entry.is_file(follow_symlinks=True) and not entry.name.startswith("."):
+                            if Path(entry.name).suffix.lower() in MANGA_EXTS:
+                                _, ch_k = self._parse_chapter_info(entry.name)
+                                manga_entries.append((ch_k, entry.name.lower(), entry.path))
+            except OSError:
+                return ""
+            if not manga_entries:
+                return ""
+            manga_entries.sort(key=lambda item: (item[0], item[1]))
+            in_prog = []
+            last_read_idx = -1
+            for idx, (_, _, fpath) in enumerate(manga_entries):
+                p_info = self.config_mgr.get_media_progress(fpath)
+                watched = bool(p_info.get("watched", False))
+                pos = float(p_info.get("position", 0.0) or 0.0)
+                prog = float(p_info.get("progress", 0.0) or 0.0)
+                ts = float(p_info.get("updated_at", 0.0) or 0.0)
+                if watched:
+                    last_read_idx = idx
+                elif pos > 0.0 or prog > 0.005:
+                    in_prog.append((ts, idx, fpath))
+            if in_prog:
+                in_prog.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                return in_prog[0][2]
+            if last_read_idx >= 0 and last_read_idx + 1 < len(manga_entries):
+                return manga_entries[last_read_idx + 1][2]
+            return manga_entries[0][2]
 
         video_entries = []
         queue = [(os.path.abspath(folder_path_str), 0)]
@@ -10868,11 +11748,11 @@ class FileManagerBackend(QObject):
         in_lib, is_movie = self._check_path_in_media_library(folder_path_str)
         if in_lib and not is_movie:
             return bool(self._find_resume_episode_in_folder(folder_path_str))
-        # Also allow resume on any folder that directly contains video episodes
+        # Also allow resume on any folder that directly contains video episodes or manga chapters
         try:
             with os.scandir(folder_path_str) as it:
                 for entry in it:
-                    if entry.is_file() and Path(entry.name).suffix.lower() in VIDEO_EXTS:
+                    if entry.is_file() and Path(entry.name).suffix.lower() in (VIDEO_EXTS | MANGA_EXTS):
                         return True
         except OSError:
             pass
@@ -10884,6 +11764,21 @@ class FileManagerBackend(QObject):
         if not ep_path:
             return {"has_resume": False, "episode_name": "", "episode_path": "", "ep_num": "", "time_str": ""}
         name = Path(ep_path).name
+        p_info = self.config_mgr.get_media_progress(ep_path)
+        if Path(ep_path).suffix.lower() in MANGA_EXTS:
+            ch_badge, _ = self._parse_chapter_info(name)
+            tot_pg = int(p_info.get("total_pages") or p_info.get("duration") or 0)
+            pos = float(p_info.get("position", 0.0) or 0.0)
+            cur_pg = int(p_info.get("page", max(0, int(pos) - 1))) + 1 if tot_pg > 0 else int(pos)
+            time_str = f"P.{cur_pg}/{tot_pg}" if (pos > 0 and tot_pg > 0) else ""
+            return {
+                "has_resume": True,
+                "episode_name": name,
+                "episode_path": ep_path,
+                "ep_num": ch_badge,
+                "badge": ch_badge,
+                "time_str": time_str,
+            }
         badge, ep_val = self._parse_episode_info(name)
         if ep_val is not None:
             ep_clean = str(int(ep_val)) if float(ep_val).is_integer() else str(ep_val)

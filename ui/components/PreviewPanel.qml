@@ -27,13 +27,17 @@ Rectangle {
             font.bold: true
         }
 
-        // Preview Viewport (Adapts to aspect ratio & shows tall vertical poster for movies & series folders!)
+        // Preview Viewport (Adapts to aspect ratio & shows tall vertical poster for movies, series & manga!)
         Item {
-            readonly property bool hasPosterImg: root.hasSelection && root.safeVal(root.item.poster) !== "" && (!root.item.is_dir || (backend && backend.showSeriesPosters))
+            readonly property bool isMangaItem: root.hasSelection && root.item.is_manga === true
+            readonly property bool isMangaWork: root.hasSelection && root.item.is_manga_work === true
+            readonly property bool hasPosterImg: root.hasSelection && root.safeVal(root.item.poster) !== "" && (!root.item.is_dir || isMangaWork || (backend && backend.showSeriesPosters))
+            readonly property bool hasMangaThumb: isMangaItem && root.safeVal(root.item.thumb) !== ""
+            readonly property bool isPortraitPreview: hasPosterImg || isMangaItem
             Layout.fillWidth: true
             Layout.preferredHeight: Math.min(
-                Math.round((hasPosterImg ? 255 : 180) * Theme.scaleFactor),
-                Math.max(110, root.height * (hasPosterImg ? 0.46 : 0.36))
+                Math.round((isPortraitPreview ? 255 : 180) * Theme.scaleFactor),
+                Math.max(110, root.height * (isPortraitPreview ? 0.46 : 0.36))
             )
 
             // Folder Preview inside Details Panel (when no vertical poster overrides it)
@@ -45,9 +49,9 @@ Rectangle {
                 previews: (root.hasSelection && root.item.folder_previews) ? root.item.folder_previews : []
             }
 
-            // Image, Video, or Jellyfin Vertical Movie Poster Preview (With Rounded Corners Mask Matching Exact Painted Bounds)
+            // Image, Video, Manga Cover, or Vertical Poster Preview (With Rounded Corners Mask Matching Exact Painted Bounds)
             Item {
-                visible: root.hasSelection && (parent.hasPosterImg || root.item.is_image === true || (root.item.is_video === true && root.safeVal(root.item.thumb) !== ""))
+                visible: root.hasSelection && (parent.hasPosterImg || parent.hasMangaThumb || root.item.is_image === true || (root.item.is_video === true && root.safeVal(root.item.thumb) !== ""))
                 anchors.fill: parent
 
                 Image {
@@ -139,7 +143,7 @@ Rectangle {
             // Crisp Vector Icon or Empty / No Selection Fallback
             Rectangle {
                 anchors.fill: parent
-                visible: !root.hasSelection || (!root.item.is_dir && !root.item.is_image && (!root.item.is_video || root.safeVal(root.item.thumb) === "") && root.safeVal(root.item.preview_text) === "")
+                visible: !root.hasSelection || (!root.item.is_dir && !root.item.is_image && !parent.hasMangaThumb && (!root.item.is_video || root.safeVal(root.item.thumb) === "") && root.safeVal(root.item.preview_text) === "" && !parent.isMangaItem)
                 color: Theme.bgSurface
                 radius: Theme.radiusMedium
                 border.color: Theme.borderDim
@@ -175,6 +179,23 @@ Rectangle {
                         font.pixelSize: Theme.fontSizeNormal
                         font.bold: parent.parent.hasCustomFileIcon
                     }
+                }
+            }
+
+            // Loading Cover placeholder for Manga files while fast thumbnail renders
+            Rectangle {
+                anchors.fill: parent
+                visible: parent.isMangaItem && !parent.hasMangaThumb
+                color: Theme.bgSurface
+                radius: Theme.radiusMedium
+                border.color: Theme.borderDim
+                border.width: 1
+
+                Text {
+                    anchors.centerIn: parent
+                    text: "📖 Loading cover…"
+                    color: Theme.textTertiary
+                    font.pixelSize: Theme.fontSizeNormal
                 }
             }
         }
@@ -245,15 +266,106 @@ Rectangle {
                     }
                 }
 
-                DetailRow { label: "Selected"; val: (root.hasSelection && root.item.is_multi === true) ? (String(root.item.multi_count) + " Items") : "" }
-                DetailRow { label: "Episode"; val: root.hasSelection ? root.safeVal(root.item.episode_title) : "" }
-                DetailRow { label: "Rating"; val: (root.hasSelection && root.safeVal(root.item.rating) !== "") ? ("⭐ " + root.safeVal(root.item.rating)) : "" }
-                DetailRow { label: "Type"; val: root.hasSelection ? root.safeVal(root.item.type) : "Directory" }
-                DetailRow { label: (root.hasSelection && root.item.is_multi === true) ? "Total Size" : "Size"; val: root.hasSelection ? root.safeVal(root.item.size) : "" }
-                DetailRow { label: "Modified"; val: root.hasSelection ? root.safeVal(root.item.modified) : "" }
-
                 readonly property bool isVideoItem: root.hasSelection && root.item.is_video === true
                 readonly property bool isImageItem: root.hasSelection && root.item.is_image === true
+                readonly property bool isMangaChapter: root.hasSelection && root.item.is_manga === true
+                readonly property bool isMangaWorkItem: root.hasSelection && root.item.is_manga_work === true
+
+                // Manga Reading Status Pill + Progress Bar
+                ColumnLayout {
+                    visible: detailsCol.isMangaChapter || detailsCol.isMangaWorkItem
+                    Layout.fillWidth: true
+                    spacing: 6
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Rectangle {
+                            readonly property bool isDone: Boolean(root.hasSelection && root.item.is_watched === true)
+                            readonly property real progVal: root.hasSelection ? Number(root.item.progress || 0) : 0
+                            implicitWidth: mangaStatusTxt.implicitWidth + 14
+                            implicitHeight: Math.round(20 * Theme.scaleFactor)
+                            radius: Math.round(10 * Theme.scaleFactor)
+                            color: isDone ? "#2610b981" : (progVal > 0 ? "#240a84ff" : Theme.bgSurface)
+                            border.color: isDone ? "#10b981" : (progVal > 0 ? "#0a84ff" : Theme.borderDim)
+                            border.width: 1
+
+                            Text {
+                                id: mangaStatusTxt
+                                anchors.centerIn: parent
+                                text: root.hasSelection ? ((parent.isDone ? "✓ " : "") + root.safeVal(root.item.manga_status)) : ""
+                                color: parent.isDone ? "#34d399" : (parent.progVal > 0 ? "#60a5fa" : Theme.textSecondary)
+                                font.pixelSize: Math.round(10 * Theme.scaleFactor)
+                                font.bold: true
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: Math.max(4, Math.round(4 * Theme.scaleFactor))
+                        radius: implicitHeight / 2
+                        color: "#22ffffff"
+                        clip: true
+
+                        Rectangle {
+                            width: parent.width * Math.min(1.0, Math.max(0.0, root.hasSelection ? (root.item.is_watched ? 1.0 : Number(root.item.progress || 0)) : 0))
+                            height: parent.height
+                            radius: parent.radius
+                            color: (root.hasSelection && root.item.is_watched) ? "#10b981" : "#0a84ff"
+                        }
+                    }
+                }
+
+                // Manga Action Button
+                Rectangle {
+                    visible: detailsCol.isMangaChapter || detailsCol.isMangaWorkItem
+                    Layout.fillWidth: true
+                    implicitHeight: Math.round(32 * Theme.scaleFactor)
+                    radius: Theme.radiusMedium
+                    color: mangaOpenMouse.containsMouse ? "#2591ff" : "#0a84ff"
+
+                    Text {
+                        anchors.centerIn: parent
+                        text: detailsCol.isMangaWorkItem ? "📖 Resume Reading" : "📖 Read in AetherView"
+                        color: "#ffffff"
+                        font.pixelSize: Theme.fontSizeSmall
+                        font.bold: true
+                    }
+
+                    MouseArea {
+                        id: mangaOpenMouse
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: {
+                            if (!backend || !root.hasSelection) return
+                            if (detailsCol.isMangaWorkItem) {
+                                backend.resumeMediaFolder(root.safeVal(root.item.path))
+                            } else {
+                                backend.openInAetherView(root.safeVal(root.item.path))
+                            }
+                        }
+                    }
+                }
+
+                DetailRow { visible: detailsCol.isMangaChapter || detailsCol.isMangaWorkItem; label: "Series"; val: root.hasSelection ? root.safeVal(root.item.manga_series) : "" }
+                DetailRow { visible: detailsCol.isMangaChapter; label: "Chapter"; val: root.hasSelection ? root.safeVal(root.item.manga_chapter) : "" }
+                DetailRow { visible: detailsCol.isMangaChapter; label: "Pages"; val: root.hasSelection ? root.safeVal(root.item.manga_pages) : "" }
+                DetailRow { visible: detailsCol.isMangaChapter; label: "Format"; val: root.hasSelection ? root.safeVal(root.item.manga_format) : "" }
+                DetailRow { visible: detailsCol.isMangaChapter; label: "File"; val: root.hasSelection ? root.safeVal(root.item.name) : "" }
+                DetailRow { visible: detailsCol.isMangaWorkItem; label: "Chapters"; val: root.hasSelection ? root.safeVal(root.item.manga_chapters_str) : "" }
+                DetailRow { visible: detailsCol.isMangaWorkItem; label: "Next Up"; val: root.hasSelection ? root.safeVal(root.item.manga_resume_str) : "" }
+
+                DetailRow { label: "Selected"; val: (root.hasSelection && root.item.is_multi === true) ? (String(root.item.multi_count) + " Items") : "" }
+                DetailRow { visible: !detailsCol.isMangaChapter && !detailsCol.isMangaWorkItem; label: "Episode"; val: root.hasSelection ? root.safeVal(root.item.episode_title) : "" }
+                DetailRow { label: "Rating"; val: (root.hasSelection && root.safeVal(root.item.rating) !== "") ? ("⭐ " + root.safeVal(root.item.rating)) : "" }
+                DetailRow { visible: !detailsCol.isMangaChapter; label: "Type"; val: root.hasSelection ? root.safeVal(root.item.type) : "Directory" }
+                DetailRow { label: (root.hasSelection && root.item.is_multi === true) ? "Total Size" : "Size"; val: root.hasSelection ? root.safeVal(root.item.size) : "" }
+                DetailRow { label: "Modified"; val: root.hasSelection ? root.safeVal(root.item.modified) : "" }
 
                 DetailRow { visible: detailsCol.isImageItem; label: "Resolution"; val: root.hasSelection ? (root.safeVal(root.item.resolution) || "…") : "" }
                 DetailRow { visible: detailsCol.isImageItem; label: "Format / Codec"; val: root.hasSelection ? (root.safeVal(root.item.codec) || "…") : "" }

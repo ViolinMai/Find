@@ -90,6 +90,7 @@ class ConfigManager:
         "media_hub_hidden": {},
         "media_libraries": [],
         "movie_folders": [],
+        "manga_custom_posters": {},
         "mpv_both_config": (
             "vo=gpu-next\n"
             "gpu-api=vulkan\n"
@@ -449,6 +450,35 @@ class ConfigManager:
             prev["ext_sub"] = str(ext_sub_path)
             self._progress[file_path] = prev
             self.save_progress()
+
+    def get_manga_custom_poster(self, folder_path: str) -> str:
+        if not folder_path:
+            return ""
+        norm = os.path.abspath(folder_path)
+        posters = self.get("manga_custom_posters", {}) or {}
+        cand = str(posters.get(norm) or posters.get(folder_path) or "")
+        return cand if (cand and os.path.isfile(cand)) else ""
+
+    def set_manga_custom_poster(self, folder_path: str, poster_path: str):
+        if not folder_path:
+            return
+        norm = os.path.abspath(folder_path)
+        posters = dict(self.get("manga_custom_posters", {}) or {})
+        posters[norm] = os.path.abspath(poster_path) if poster_path else ""
+        if not posters[norm]:
+            posters.pop(norm, None)
+        self.set("manga_custom_posters", posters)
+
+    def clear_manga_custom_poster(self, folder_path: str) -> str:
+        if not folder_path:
+            return ""
+        norm = os.path.abspath(folder_path)
+        posters = dict(self.get("manga_custom_posters", {}) or {})
+        old = posters.pop(norm, "")
+        if folder_path != norm:
+            old = old or posters.pop(folder_path, "")
+        self.set("manga_custom_posters", posters)
+        return str(old or "")
 
     def get_pinned_in_folder(self, folder_path: str) -> list:
         if not folder_path:

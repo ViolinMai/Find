@@ -13,9 +13,11 @@ StyledMenu {
     property bool isAiringItem: false
     property string airingId: ""
     property string airingLinkedPath: ""
+    readonly property bool isMangaTarget: backend ? (root.isDir ? backend.isMangaWorkFolder(root.targetPath) : backend.isMangaFile(root.targetPath)) : false
 
     signal requestAiringLinkModal(string airingId, string airingTitle)
     signal requestSyncplayPicker(string workPath, string workTitle)
+    signal requestChangeMangaPoster(string workPath)
 
     function popupSafe(anchorItem, mouseX, mouseY) {
         if (anchorItem && mouseX !== undefined && mouseY !== undefined) {
@@ -26,8 +28,10 @@ StyledMenu {
     }
 
     StyledMenuItem {
-        iconGlyph: "▶"
-        text: root.isDir ? "Open / Resume Show" : "Play Episode in MPV"
+        iconGlyph: root.isMangaTarget ? "📖" : "▶"
+        text: root.isMangaTarget
+              ? (root.isDir ? "Open / Resume Manga" : "Read Chapter in AetherView")
+              : (root.isDir ? "Open / Resume Show" : "Play Episode in MPV")
         font.bold: true
         onTriggered: {
             if (!backend) return
@@ -40,7 +44,7 @@ StyledMenu {
     }
 
     StyledMenuItem {
-        visible: !root.isAiringItem && root.targetPath !== ""
+        visible: !root.isAiringItem && !root.isMangaTarget && root.targetPath !== ""
         iconGlyph: "🔄"
         text: root.isDir ? "Watch in Syncplay (Choose Episode)..." : "Play in Syncplay"
         font.bold: true
@@ -52,6 +56,21 @@ StyledMenu {
                 backend.launchInSyncplay(root.targetPath, -1)
             }
         }
+    }
+
+    StyledMenuItem {
+        visible: root.isDir && root.isMangaTarget
+        iconGlyph: "🖼️"
+        text: "Change Manga Poster..."
+        font.bold: true
+        onTriggered: root.requestChangeMangaPoster(root.targetPath)
+    }
+
+    StyledMenuItem {
+        visible: root.isDir && root.isMangaTarget && backend && backend.hasMangaCustomPoster(root.targetPath)
+        iconGlyph: "↺"
+        text: "Reset Manga Poster to Ch. 1"
+        onTriggered: if (backend) backend.resetMangaCustomPoster(root.targetPath)
     }
 
     StyledMenuItem {
@@ -158,14 +177,14 @@ StyledMenu {
     StyledMenuItem {
         visible: !root.isDir && !root.isAiringItem
         iconGlyph: "✓"
-        text: "Mark as Watched"
+        text: root.isMangaTarget ? "Mark Chapter as Read" : "Mark as Watched"
         onTriggered: if (backend) backend.markMediaWatched(root.targetPath, true)
     }
 
     StyledMenuItem {
         visible: !root.isDir && !root.isAiringItem
         iconGlyph: "↺"
-        text: "Reset Watch Progress"
+        text: root.isMangaTarget ? "Reset Reading Progress" : "Reset Watch Progress"
         onTriggered: if (backend) backend.markMediaWatched(root.targetPath, false)
     }
 

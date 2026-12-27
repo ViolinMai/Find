@@ -97,6 +97,9 @@ Dialog {
                 } else if (root.activePickerTarget === "media_lib_movies") {
                     backend.addMediaLibrary(selected, "movies")
                     root.mediaLibsList = backend.getMediaLibraries()
+                } else if (root.activePickerTarget === "media_lib_manga") {
+                    backend.addMediaLibrary(selected, "manga")
+                    root.mediaLibsList = backend.getMediaLibraries()
                 } else if (root.activePickerTarget.startsWith("link_custom_airing_")) {
                     var targetAid = root.activePickerTarget.replace("link_custom_airing_", "")
                     backend.linkAiringToMediaFolder(targetAid, selected)
@@ -2249,8 +2252,8 @@ Dialog {
                     }
 
                     SectionCard {
-                        sectionTitle: "Registered Media Libraries (Series / Anime / Movies)"
-                        sectionSubtitle: "Right-click any anime folder to 'Resume' directly from where you left off."
+                        sectionTitle: "Registered Media Libraries (Series / Anime / Movies / Manga)"
+                        sectionSubtitle: "Right-click any anime/manga folder to 'Resume' directly from where you left off."
 
                         RowLayout {
                             spacing: 8
@@ -2267,6 +2270,13 @@ Dialog {
                                 onClicked: {
                                     root.activePickerTarget = "media_lib_movies"
                                     backend.openInternalPicker("folder", "", "Select Movies Root Folder")
+                                }
+                            }
+                            ActionBtn {
+                                text: "📖 Add Manga Folder..."
+                                onClicked: {
+                                    root.activePickerTarget = "media_lib_manga"
+                                    backend.openInternalPicker("folder", "", "Select Manga Root Folder")
                                 }
                             }
                         }
@@ -2289,7 +2299,7 @@ Dialog {
                                         anchors.rightMargin: 10
                                         spacing: 10
 
-                                        Text { text: modelData.mode === "movies" ? "🎬" : "📺"; font.pixelSize: Theme.fontSizeMedium }
+                                        Text { text: modelData.mode === "movies" ? "🎬" : (modelData.mode === "manga" ? "📖" : "📺"); font.pixelSize: Theme.fontSizeMedium }
                                         ColumnLayout {
                                             Layout.fillWidth: true
                                             spacing: 0
@@ -2297,9 +2307,9 @@ Dialog {
                                             Text { text: modelData.path; color: Theme.textTertiary; font.pixelSize: Theme.fontSizeSmall; elide: Text.ElideMiddle; Layout.fillWidth: true }
                                         }
                                         ActionBtn {
-                                            text: modelData.mode === "movies" ? "Movies" : "Series"
+                                            text: modelData.mode === "movies" ? "Movies" : (modelData.mode === "manga" ? "Manga" : "Series")
                                             onClicked: {
-                                                var nextMode = modelData.mode === "movies" ? "series" : "movies"
+                                                var nextMode = modelData.mode === "series" ? "movies" : (modelData.mode === "movies" ? "manga" : "series")
                                                 backend.setMediaLibraryMode(modelData.path, nextMode)
                                             }
                                         }

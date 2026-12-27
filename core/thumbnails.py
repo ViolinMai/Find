@@ -1,4 +1,6 @@
 import os
+import re
+import io
 import time
 import hashlib
 import json
@@ -6,6 +8,7 @@ import threading
 import tempfile
 import subprocess
 import shutil
+import zipfile
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QTimer
 from PIL import Image, ImageDraw, ImageChops
@@ -24,6 +27,10 @@ def _get_key_lock(hash_key: str) -> threading.Lock:
         return lk
 
 
+def _natural_sort_key(s: str):
+    return [int(c) if c.isdigit() else c.lower() for c in re.split(r'(\d+)', str(s))]
+
+
 def _is_file_incomplete(file_path: str) -> bool:
     """Strict guard: never generate thumbnails for actively downloading or tiny/corrupt files."""
     for sidecar in (".aria2", ".part", ".crdownload", ".tmp", ".!qb"):
@@ -31,7 +38,9 @@ def _is_file_incomplete(file_path: str) -> bool:
             return True
     try:
         st = os.stat(file_path)
-        if st.st_size < 65536:  # < 64 KB
+        ext = os.path.splitext(file_path)[1].lower()
+        min_bytes = 1024 if ext in MANGA_EXTS else 65536
+        if st.st_size < min_bytes:
             return True
     except OSError:
         return True
@@ -40,6 +49,7 @@ def _is_file_incomplete(file_path: str) -> bool:
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".ico"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".avi", ".mov", ".flv", ".m4v"}
+MANGA_EXTS = {".cbz", ".pdf"}
 TEXT_EXTS = {
     ".txt", ".md", ".py", ".rs", ".json", ".toml", ".yaml", ".yml",
     ".ini", ".conf", ".cfg", ".sh", ".c", ".cpp", ".h", ".hpp",
@@ -119,7 +129,7 @@ def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cach
         if not p.exists() or not p.is_file():
             return ""
         ext = p.suffix.lower()
-        if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+        if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS and ext not in MANGA_EXTS:
             return ""
 
         if not save_to_cache and ext == ".svg":
@@ -129,6 +139,9 @@ def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cach
         if ext in VIDEO_EXTS:
             # Videos: filename + size so moving between folders keeps cache shared between Find & --mh without collisions
             key = f"{p.name}_{st.st_size}_v5_vid".encode("utf-8")
+        elif ext in MANGA_EXTS:
+            # Manga chapters: filename + size + mtime
+            key = f"{p.name}_{st.st_size}_{int(st.st_mtime)}_v5_manga".encode("utf-8")
         else:
             # Images: full path + size + mtime so identical names like icon.ico in different folders NEVER collide
             key = f"{os.path.abspath(str(p))}_{st.st_size}_{int(st.st_mtime)}_v5_img".encode("utf-8")
@@ -149,11 +162,11 @@ def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cach
         if ext == ".svg":
             return str(p)
 
-        # Strict guard: skip incomplete/downloading video files
-        if ext in VIDEO_EXTS and _is_file_incomplete(str(p)):
+        # Strict guard: skip incomplete/downloading video or manga files
+        if (ext in VIDEO_EXTS or ext in MANGA_EXTS) and _is_file_incomplete(str(p)):
             return ""
 
-        # Per-file lock prevents duplicate ffmpeg runs for the same episode
+        # Per-file lock prevents duplicate ffmpeg/mutool runs for the same item
         with _get_key_lock(hash_base):
             for cand_ext in (".png", ".jpg"):
                 cand = target_dir / f"{hash_base}{cand_ext}"
@@ -162,6 +175,82 @@ def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cach
 
             thumb_path = target_dir / f"{hash_base}.png"
             tmp_thumb = target_dir / f"{hash_base}.tmp.{os.getpid()}.{threading.get_ident()}.png"
+
+            if ext == ".cbz":
+                try:
+                    with zipfile.ZipFile(str(p), "r") as zf:
+                        img_names = [
+                            name for name in zf.namelist()
+                            if not name.endswith("/")
+                            and "__MACOSX" not in name
+                            and not os.path.basename(name).startswith(".")
+                            and os.path.splitext(name)[1].lower() in IMAGE_EXTS
+                        ]
+                        if not img_names:
+                            return ""
+                        img_names.sort(key=_natural_sort_key)
+                        first_data = zf.read(img_names[0])
+                    with Image.open(io.BytesIO(first_data)) as img:
+                        img.thumbnail((480, 720), Image.Resampling.LANCZOS)
+                        img.convert("RGBA").save(str(tmp_thumb), "PNG", optimize=True)
+                    _apply_rounded_corners_to_file(tmp_thumb)
+                    os.replace(tmp_thumb, thumb_path)
+                    if save_to_cache:
+                        _record_manifest_entry(cache_dir, thumb_path.name, file_path)
+                    return str(thumb_path)
+                except Exception:
+                    if tmp_thumb.exists():
+                        try:
+                            tmp_thumb.unlink()
+                        except OSError:
+                            pass
+                    return ""
+
+            if ext == ".pdf":
+                tmp_raw = target_dir / f"{hash_base}.raw.{os.getpid()}.{threading.get_ident()}.png"
+                rendered_ok = False
+                try:
+                    if shutil.which("mutool"):
+                        res_mu = subprocess.run(
+                            ["mutool", "draw", "-F", "png", "-w", "480", "-o", str(tmp_raw), str(p), "1"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=4.0,
+                        )
+                        if res_mu.returncode == 0 and tmp_raw.exists() and tmp_raw.stat().st_size > 200:
+                            rendered_ok = True
+                    if not rendered_ok and shutil.which("pdftoppm"):
+                        prefix = str(tmp_raw.with_suffix(""))
+                        res_pp = subprocess.run(
+                            ["pdftoppm", "-png", "-scale-to-x", "480", "-scale-to-y", "-1", "-f", "1", "-l", "1", "-singlefile", str(p), prefix],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5.0,
+                        )
+                        pp_out = Path(prefix + ".png")
+                        if res_pp.returncode == 0 and pp_out.exists() and pp_out.stat().st_size > 200:
+                            if pp_out != tmp_raw:
+                                os.replace(pp_out, tmp_raw)
+                            rendered_ok = True
+                    if rendered_ok:
+                        with Image.open(tmp_raw) as img:
+                            img.thumbnail((480, 720), Image.Resampling.LANCZOS)
+                            img.convert("RGBA").save(str(tmp_thumb), "PNG", optimize=True)
+                        _apply_rounded_corners_to_file(tmp_thumb)
+                        os.replace(tmp_thumb, thumb_path)
+                        if save_to_cache:
+                            _record_manifest_entry(cache_dir, thumb_path.name, file_path)
+                        return str(thumb_path)
+                except Exception:
+                    pass
+                finally:
+                    for junk in (tmp_raw, tmp_thumb):
+                        if junk.exists():
+                            try:
+                                junk.unlink()
+                            except OSError:
+                                pass
+                return ""
 
             if ext in IMAGE_EXTS:
                 with Image.open(p) as img:
@@ -304,6 +393,10 @@ class FolderPreviewTask(QRunnable):
                                         media_hits.append(("image", entry.path, entry.name))
                                         if len(media_hits) >= 4:
                                             break
+                                    elif ext in MANGA_EXTS:
+                                        media_hits.append(("manga", entry.path, entry.name))
+                                        if len(media_hits) >= 4:
+                                            break
                                     elif ext in TEXT_EXTS and len(text_hits) < 2:
                                         text_hits.append(("text", entry.path, entry.name))
                             except OSError:
@@ -317,7 +410,8 @@ class FolderPreviewTask(QRunnable):
 
             videos = [x for x in media_hits if x[0] == "video"]
             images = [x for x in media_hits if x[0] == "image"]
-            combined = (videos + images + text_hits)[:4]
+            mangas = sorted([x for x in media_hits if x[0] == "manga"], key=lambda it: _natural_sort_key(it[2]))
+            combined = (videos + images + mangas + text_hits)[:4]
 
             previews = []
             for kind, fpath, fname in combined:
@@ -329,10 +423,10 @@ class FolderPreviewTask(QRunnable):
                         "snippet": "",
                         "name": fname
                     })
-                elif kind == "video":
+                elif kind in ("video", "manga"):
                     thumb = generate_single_thumbnail_sync(fpath, self.cache_dir, save_to_cache=False)
                     previews.append({
-                        "kind": "video",
+                        "kind": "image" if kind == "manga" else "video",
                         "thumb": thumb,
                         "snippet": "",
                         "name": fname
@@ -445,7 +539,7 @@ class ThumbnailManager(QObject):
         if not file_path:
             return False
         ext_low = os.path.splitext(file_path)[1].lower()
-        return ext_low in IMAGE_EXTS or ext_low in VIDEO_EXTS
+        return ext_low in IMAGE_EXTS or ext_low in VIDEO_EXTS or ext_low in MANGA_EXTS
 
     def get_existing_thumbnail(self, file_path: str):
         if not file_path:
@@ -453,12 +547,14 @@ class ThumbnailManager(QObject):
         ext_low = os.path.splitext(file_path)[1].lower()
         if ext_low == ".svg":
             return file_path
-        if ext_low not in IMAGE_EXTS and ext_low not in VIDEO_EXTS:
+        if ext_low not in IMAGE_EXTS and ext_low not in VIDEO_EXTS and ext_low not in MANGA_EXTS:
             return ""
         try:
             st = os.stat(file_path)
             if ext_low in VIDEO_EXTS:
                 key = f"{os.path.basename(file_path)}_{st.st_size}_v5_vid".encode("utf-8")
+            elif ext_low in MANGA_EXTS:
+                key = f"{os.path.basename(file_path)}_{st.st_size}_{int(st.st_mtime)}_v5_manga".encode("utf-8")
             else:
                 key = f"{os.path.abspath(file_path)}_{st.st_size}_{int(st.st_mtime)}_v5_img".encode("utf-8")
             hash_base = hashlib.md5(key).hexdigest()
@@ -487,7 +583,7 @@ class ThumbnailManager(QObject):
             return
 
         ext = Path(file_path).suffix.lower()
-        if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS:
+        if ext not in IMAGE_EXTS and ext not in VIDEO_EXTS and ext not in MANGA_EXTS:
             return
 
         existing = self.get_existing_thumbnail(file_path)

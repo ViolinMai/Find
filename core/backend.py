@@ -4694,7 +4694,7 @@ class FileManagerBackend(QObject):
                 import tomllib
                 with open(cfg_path, "rb") as f:
                     cfg_data = tomllib.load(f)
-                for key in ("manga_root_folders", "novel_root_folders"):
+                for key in ("manga_root_folders", "novel_root_folders", "manga_work_folders", "novel_work_folders"):
                     for rp in cfg_data.get(key, []) or []:
                         if isinstance(rp, str) and rp:
                             roots.add(os.path.realpath(rp))
@@ -4723,10 +4723,10 @@ class FileManagerBackend(QObject):
         if not path_str or path_str.startswith(("recent://", "trash://", "favorites://", "mediahub://")):
             return False
         norm_p = os.path.realpath(path_str)
-        # 1. Registered Find manga libraries
+        # 1. Registered Find manga & novels libraries
         libs = self.config_mgr.get("media_libraries", [])
         for item in libs:
-            if not isinstance(item, dict) or item.get("mode") != "manga":
+            if not isinstance(item, dict) or item.get("mode") not in ("manga", "novels"):
                 continue
             lp = item.get("path", "")
             if not lp:
@@ -4931,7 +4931,7 @@ class FileManagerBackend(QObject):
         norm_p = os.path.abspath(os.path.expanduser(folder_path))
         if not os.path.isdir(norm_p):
             return
-        valid_mode = mode if mode in ("series", "movies", "manga") else "series"
+        valid_mode = mode if mode in ("series", "movies", "manga", "novels") else "series"
         libs = self.getMediaLibraries()
         for entry in libs:
             if entry["path"] == norm_p:
@@ -4953,7 +4953,7 @@ class FileManagerBackend(QObject):
 
     @Slot(str, str)
     def setMediaLibraryMode(self, folder_path: str, mode: str):
-        valid_mode = mode if mode in ("series", "movies", "manga") else "series"
+        valid_mode = mode if mode in ("series", "movies", "manga", "novels") else "series"
         libs = self.getMediaLibraries()
         for entry in libs:
             if entry["path"] == folder_path:
@@ -4962,6 +4962,22 @@ class FileManagerBackend(QObject):
         self.mediaLibraryStateChanged.emit()
         self.mediaHubConfigChanged.emit()
         self.refresh()
+
+    @Slot(result="QVariantList")
+    def getMigrationRoots(self):
+        from core.progress_migration import discover_migration_roots
+        return discover_migration_roots(self.config_mgr)
+
+    @Slot(str, str, result="QVariantMap")
+    def migrateMediaProgress(self, old_root: str, new_root: str):
+        from core.progress_migration import migrate_media_progress
+        res = migrate_media_progress(self.config_mgr, old_root, new_root)
+        if res.get("ok"):
+            self._aether_roots_mtimes = (None, None)
+            self.mediaLibraryStateChanged.emit()
+            self.mediaHubConfigChanged.emit()
+            self.refresh()
+        return res
 
     @Property(bool, notify=mediaLibraryStateChanged)
     def isMediaLibraryView(self):

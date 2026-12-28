@@ -25,6 +25,8 @@ Dialog {
     property var favoritesList: backend ? backend.getFavorites() : []
     property var recentFoldersList: backend ? backend.getRecentWatchedFolders() : []
     property var mediaLibsList: backend ? backend.getMediaLibraries() : []
+    property var migrationRootsList: backend ? backend.getMigrationRoots() : []
+    property string migrationStatusText: ""
     property var mediaHubRowsList: backend ? backend.getMediaHubRowConfig() : []
     property int mediaHubHiddenCount: backend ? backend.getMediaHubHiddenCount() : 0
     property var ignoredAiringList: backend ? backend.getIgnoredAiringItems() : []
@@ -100,6 +102,15 @@ Dialog {
                 } else if (root.activePickerTarget === "media_lib_manga") {
                     backend.addMediaLibrary(selected, "manga")
                     root.mediaLibsList = backend.getMediaLibraries()
+                } else if (root.activePickerTarget === "media_lib_novels") {
+                    backend.addMediaLibrary(selected, "novels")
+                    root.mediaLibsList = backend.getMediaLibraries()
+                } else if (root.activePickerTarget.startsWith("migrate_root_")) {
+                    var oldPath = root.activePickerTarget.replace("migrate_root_", "")
+                    var res = backend.migrateMediaProgress(oldPath, selected)
+                    root.migrationStatusText = res && res.message ? res.message : "Migration completed."
+                    root.mediaLibsList = backend.getMediaLibraries()
+                    root.migrationRootsList = backend.getMigrationRoots()
                 } else if (root.activePickerTarget.startsWith("link_custom_airing_")) {
                     var targetAid = root.activePickerTarget.replace("link_custom_airing_", "")
                     backend.linkAiringToMediaFolder(targetAid, selected)
@@ -113,7 +124,10 @@ Dialog {
             }
         }
         function onMediaLibraryStateChanged() {
-            if (backend) root.mediaLibsList = backend.getMediaLibraries()
+            if (backend) {
+                root.mediaLibsList = backend.getMediaLibraries()
+                root.migrationRootsList = backend.getMigrationRoots()
+            }
         }
         function onMediaHubConfigChanged() {
             if (backend) {
@@ -2279,13 +2293,13 @@ Dialog {
                     }
 
                     SectionCard {
-                        sectionTitle: "Registered Media Libraries (Series / Anime / Movies / Manga)"
-                        sectionSubtitle: "Right-click any anime/manga folder to 'Resume' directly from where you left off."
+                        sectionTitle: "Registered Media Libraries (Series / Anime / Movies / Manga / Novels)"
+                        sectionSubtitle: "Right-click any anime/manga folder to 'Resume' directly from where you left off. Novel and Manga roots sync with AetherView."
 
                         RowLayout {
                             spacing: 8
                             ActionBtn {
-                                text: "＋ Add Series / Anime Folder..."
+                                text: "＋ Add Series / Anime..."
                                 isPrimary: true
                                 onClicked: {
                                     root.activePickerTarget = "media_lib_series"
@@ -2293,17 +2307,24 @@ Dialog {
                                 }
                             }
                             ActionBtn {
-                                text: "🎬 Add Movies Folder..."
+                                text: "🎬 Add Movies..."
                                 onClicked: {
                                     root.activePickerTarget = "media_lib_movies"
                                     backend.openInternalPicker("folder", "", "Select Movies Root Folder")
                                 }
                             }
                             ActionBtn {
-                                text: "📖 Add Manga Folder..."
+                                text: "📖 Add Manga..."
                                 onClicked: {
                                     root.activePickerTarget = "media_lib_manga"
                                     backend.openInternalPicker("folder", "", "Select Manga Root Folder")
+                                }
+                            }
+                            ActionBtn {
+                                text: "📚 Add Novels..."
+                                onClicked: {
+                                    root.activePickerTarget = "media_lib_novels"
+                                    backend.openInternalPicker("folder", "", "Select Novels Root Folder")
                                 }
                             }
                         }
@@ -2326,7 +2347,7 @@ Dialog {
                                         anchors.rightMargin: 10
                                         spacing: 10
 
-                                        Text { text: modelData.mode === "movies" ? "🎬" : (modelData.mode === "manga" ? "📖" : "📺"); font.pixelSize: Theme.fontSizeMedium }
+                                        Text { text: modelData.mode === "movies" ? "🎬" : (modelData.mode === "manga" ? "📖" : (modelData.mode === "novels" ? "📚" : "📺")); font.pixelSize: Theme.fontSizeMedium }
                                         ColumnLayout {
                                             Layout.fillWidth: true
                                             spacing: 0
@@ -2334,9 +2355,9 @@ Dialog {
                                             Text { text: modelData.path; color: Theme.textTertiary; font.pixelSize: Theme.fontSizeSmall; elide: Text.ElideMiddle; Layout.fillWidth: true }
                                         }
                                         ActionBtn {
-                                            text: modelData.mode === "movies" ? "Movies" : (modelData.mode === "manga" ? "Manga" : "Series")
+                                            text: modelData.mode === "movies" ? "Movies" : (modelData.mode === "manga" ? "Manga" : (modelData.mode === "novels" ? "Novels" : "Series"))
                                             onClicked: {
-                                                var nextMode = modelData.mode === "series" ? "movies" : (modelData.mode === "movies" ? "manga" : "series")
+                                                var nextMode = modelData.mode === "series" ? "movies" : (modelData.mode === "movies" ? "manga" : (modelData.mode === "manga" ? "novels" : "series"))
                                                 backend.setMediaLibraryMode(modelData.path, nextMode)
                                             }
                                         }
@@ -2348,6 +2369,92 @@ Dialog {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    SectionCard {
+                        sectionTitle: "🔄 Progress Migration (نقل Progress)"
+                        sectionSubtitle: "Manually relocate Series, Anime, Movies, Manga, or Novels progress after moving a drive or folder. Missing or deleted folders never auto-corrupt data. Timestamped backups are created first."
+
+                        Text {
+                            visible: root.migrationRootsList.length === 0
+                            text: "No tracked roots found yet."
+                            color: Theme.textTertiary
+                            font.pixelSize: Theme.fontSizeSmall
+                        }
+
+                        ColumnLayout {
+                            visible: root.migrationRootsList.length > 0
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Repeater {
+                                model: root.migrationRootsList
+                                delegate: Rectangle {
+                                    Layout.fillWidth: true
+                                    height: Math.round(48 * Theme.scaleFactor)
+                                    radius: Theme.radiusSmall
+                                    color: Theme.bgSurface
+                                    border.color: modelData.exists ? Theme.borderDim : "#66f59e0b"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 12
+                                        anchors.rightMargin: 10
+                                        spacing: 10
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 1
+                                            RowLayout {
+                                                spacing: 8
+                                                Text {
+                                                    text: modelData.name + "  [" + modelData.mode + "]"
+                                                    color: Theme.textPrimary
+                                                    font.bold: true
+                                                    font.pixelSize: Theme.fontSizeSmall
+                                                }
+                                                Text {
+                                                    text: modelData.exists ? "Found" : "Missing"
+                                                    color: modelData.exists ? "#34d399" : "#fbbf24"
+                                                    font.bold: true
+                                                    font.pixelSize: Theme.fontSizeSmall
+                                                }
+                                                Text {
+                                                    text: "(" + modelData.entry_count + " items)"
+                                                    color: Theme.textTertiary
+                                                    font.pixelSize: Theme.fontSizeSmall
+                                                }
+                                            }
+                                            Text {
+                                                Layout.fillWidth: true
+                                                text: modelData.path
+                                                color: Theme.textTertiary
+                                                font.pixelSize: Theme.fontSizeSmall
+                                                elide: Text.ElideMiddle
+                                            }
+                                        }
+
+                                        ActionBtn {
+                                            text: "Relocate..."
+                                            isPrimary: !modelData.exists
+                                            onClicked: {
+                                                root.activePickerTarget = "migrate_root_" + modelData.path
+                                                backend.openInternalPicker("folder", "", "Select New Location for " + modelData.name)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            visible: root.migrationStatusText !== ""
+                            Layout.fillWidth: true
+                            text: root.migrationStatusText
+                            color: "#34d399"
+                            font.pixelSize: Theme.fontSizeSmall
+                            wrapMode: Text.WordWrap
                         }
                     }
                 }

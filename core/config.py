@@ -50,6 +50,7 @@ class ConfigManager:
         "media_hub_transparent_blur": False,
         "media_hub_3d_cards": True,
         "media_hub_home_backdrop": True,
+        "show_manga_in_media_hub": True,
         "anonymous_mode": False,
         "mal_username": "",
         "mal_client_id": "",

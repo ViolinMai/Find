@@ -383,6 +383,7 @@ class JellyfinBridge:
         self.sync_logger = JellyfinSyncLogger(self.config_mgr.cache_dir / "jellyfin_sync.log")
         self._path_map = self._load_cache()
         self._cache_file_mtime = self._get_cache_file_mtime()
+        self._last_self_save_ts = 0.0
         self._removed_keys = set()
         self._server_online = True
         self._last_fail_ts = 0.0
@@ -478,8 +479,10 @@ class JellyfinBridge:
                         json.dump(self._path_map, f, indent=2)
                         f.flush()
                         os.fsync(f.fileno())
+                    self._last_self_save_ts = time.time()
                     os.replace(tmp, self.cache_file)
                     self._cache_file_mtime = self._get_cache_file_mtime()
+                    self._last_self_save_ts = time.time()
                 finally:
                     self._release_lock(lf)
         except Exception:

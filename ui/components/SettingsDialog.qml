@@ -1436,6 +1436,33 @@ Dialog {
                                 onToggled: if (backend) backend.setMediaHubHomeBackdrop(checked)
                             }
                         }
+
+                        // Show Manga in Media Hub (--mh) Switch
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 12
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Text {
+                                    text: "Show Manga in Media Hub (--mh)"
+                                    color: Theme.textPrimary
+                                    font.pixelSize: Theme.fontSizeNormal
+                                    font.bold: true
+                                }
+                                Text {
+                                    text: "When disabled, manga progress and series appear only in AetherView and Find's file browser"
+                                    color: Theme.textTertiary
+                                    font.pixelSize: Theme.fontSizeSmall
+                                }
+                            }
+
+                            Switch {
+                                checked: (typeof backend !== "undefined" && backend) ? backend.showMangaInMediaHub : true
+                                onToggled: if (backend) backend.setShowMangaInMediaHub(checked)
+                            }
+                        }
                     }
 
                     SectionCard {

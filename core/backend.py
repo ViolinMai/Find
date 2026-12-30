@@ -2203,14 +2203,10 @@ class MediaHubBuilderTask(QRunnable):
         icon, file_type = self.backend._determine_icon_and_type(p_obj, is_dir)
         ext_low = p_obj.suffix.lower() if not is_dir else ""
         lib_mode = self.backend._get_media_library_mode(target_path)
-        is_manga_flag = bool(lib_mode == "manga" or (not is_dir and ext_low in MANGA_EXTS and self.backend._is_tracked_manga_path(target_path)))
+        is_manga_flag = bool(lib_mode in ("manga", "novels") or (not is_dir and ext_low in MANGA_EXTS and self.backend._is_tracked_manga_path(target_path)))
         existing_thumb = self.backend.thumb_mgr.get_existing_thumbnail(target_path) if not is_dir else ""
         if not existing_thumb and not is_dir and (ext_low in VIDEO_EXTS or ext_low in MANGA_EXTS):
             self.backend.thumb_mgr.request_thumbnail(target_path)
-
-        folder_previews = self.backend.thumb_mgr.get_cached_folder_preview(target_path) if is_dir else []
-        if is_dir and not folder_previews:
-            self.backend.thumb_mgr.request_folder_preview(target_path, False)
 
         p_info = self.backend.config_mgr.get_media_progress(target_path) if not is_dir else {}
         prog_val = float(override_prog if override_prog is not None else p_info.get("progress", 0.0))
@@ -2236,6 +2232,10 @@ class MediaHubBuilderTask(QRunnable):
                 poster = self.backend._resolve_folder_poster_candidate(cand_show_dir)
             else:
                 poster = self.backend._resolve_folder_poster_candidate(str(p_obj.parent))
+
+        folder_previews = self.backend.thumb_mgr.get_cached_folder_preview(target_path) if is_dir else []
+        if is_dir and not poster and not folder_previews:
+            self.backend.thumb_mgr.request_folder_preview(target_path, False)
 
         series_title = (jf_meta.get("series_name") if jf_meta else "") or (parent_jf.get("title") if parent_jf else "")
 
@@ -2373,7 +2373,7 @@ class MediaHubBuilderTask(QRunnable):
             if not in_lib:
                 continue
             if not show_manga_in_mh and (
-                self.backend._get_media_library_mode(fpath) == "manga"
+                self.backend._get_media_library_mode(fpath) in ("manga", "novels")
                 or Path(fpath).suffix.lower() in MANGA_EXTS
             ):
                 continue
@@ -2465,7 +2465,7 @@ class MediaHubBuilderTask(QRunnable):
         for lib in libs:
             if lib.get("mode") == "movies":
                 continue
-            if not show_manga_in_mh and lib.get("mode") == "manga":
+            if not show_manga_in_mh and lib.get("mode") in ("manga", "novels"):
                 continue
             lp = lib.get("path", "")
             if not lp or not os.path.isdir(lp):
@@ -2484,7 +2484,7 @@ class MediaHubBuilderTask(QRunnable):
                         p_info = self.backend.config_mgr.get_media_progress(res_ep)
                         # Only include in Next Up if this target episode/chapter hasn't been started yet, but a previous one was completed
                         if p_info.get("position", 0.0) <= 5.0 and not p_info.get("watched", False):
-                            if lib.get("mode") == "manga":
+                            if lib.get("mode") in ("manga", "novels"):
                                 ch_b, ch_key = self.backend._parse_chapter_info(Path(res_ep).name)
                                 if ch_key and ch_key != (0, 1.0) and ch_key != (999999.0, 999999.0):
                                     if not _is_hidden_item(res_ep, 0.0, 0.0):
@@ -2520,10 +2520,10 @@ class MediaHubBuilderTask(QRunnable):
         for lib in libs:
             lp = lib.get("path", "")
             lib_mode = lib.get("mode", "series")
-            if not show_manga_in_mh and lib_mode == "manga":
+            if not show_manga_in_mh and lib_mode in ("manga", "novels"):
                 continue
             is_movie_lib = (lib_mode == "movies")
-            is_manga_lib = (lib_mode == "manga")
+            is_manga_lib = (lib_mode in ("manga", "novels"))
             if not lp or not os.path.isdir(lp):
                 continue
             target_exts = MANGA_EXTS if is_manga_lib else VIDEO_EXTS
@@ -2624,10 +2624,10 @@ class MediaHubBuilderTask(QRunnable):
             lp = lib.get("path", "")
             lib_name = lib.get("name") or Path(lp).name or "Library"
             lib_mode = lib.get("mode", "series")
-            if not show_manga_in_mh and lib_mode == "manga":
+            if not show_manga_in_mh and lib_mode in ("manga", "novels"):
                 continue
             is_movie_lib = (lib_mode == "movies")
-            is_manga_lib = (lib_mode == "manga")
+            is_manga_lib = (lib_mode in ("manga", "novels"))
             target_exts = MANGA_EXTS if is_manga_lib else VIDEO_EXTS
             if not lp or not os.path.isdir(lp):
                 continue
@@ -3030,6 +3030,14 @@ class FileManagerBackend(QObject):
         self._bg_hub_sync_in_flight = False
         self._cache_sync_file = self.config_mgr.config_dir / "cache_sync_state.json"
         self._last_cache_sync_gen = 0.0
+        if self._cache_sync_file.exists():
+            try:
+                with open(self._cache_sync_file, "r", encoding="utf-8") as f:
+                    cs_data = json.load(f)
+                    if isinstance(cs_data, dict):
+                        self._last_cache_sync_gen = float(cs_data.get("generation", 0.0) or 0.0)
+            except Exception:
+                pass
         self._last_internal_progress_ts = 0.0
         self._available_seasons = []
         self._selected_season = -1
@@ -3182,7 +3190,8 @@ class FileManagerBackend(QObject):
                 pass
         self.progress_watcher = QFileSystemWatcher(self)
         if not self._launched_as_picker:
-            self._merge_aetherview_tracker_into_progress(force=True)
+            if not self._launched_as_mediahub or bool(self.config_mgr.get("show_manga_in_media_hub", True)):
+                self._merge_aetherview_tracker_into_progress(force=True)
             if not self.config_mgr.progress_file.exists():
                 self.config_mgr.save_progress()
             self.progress_watcher.addPath(str(self.config_mgr.progress_file))
@@ -3235,10 +3244,11 @@ class FileManagerBackend(QObject):
 
         self.load_directory(self._current_path)
 
-        if not self._launched_as_picker and not self._launched_as_mediahub:
+        if not self._launched_as_picker:
             self._refresh_cache_size_async()
-            QThreadPool.globalInstance().start(self.config_mgr.clean_cache)
-            QThreadPool.globalInstance().start(lambda: self.search_mgr.build_incremental_index(self._get_indexable_roots()))
+        if not self._launched_as_picker and not self._launched_as_mediahub:
+            QTimer.singleShot(8000, lambda: self._run_bg_task(self.config_mgr.clean_cache))
+            QTimer.singleShot(5000, lambda: QThreadPool.globalInstance().start(lambda: self.search_mgr.build_incremental_index(self._get_indexable_roots())))
 
     @Property(float, notify=scaleFactorChanged)
     def uiScaleFactor(self) -> float:
@@ -5310,7 +5320,10 @@ class FileManagerBackend(QObject):
             {"id": "next_up", "title": "Next Up", "visible": True},
             {"id": "airing", "title": "Airing Weekly Tracker", "visible": True},
         ]
+        show_manga = bool(self.config_mgr.get("show_manga_in_media_hub", True))
         for lib in self.getMediaLibraries():
+            if not show_manga and lib.get("mode") in ("manga", "novels"):
+                continue
             lp = lib.get("path", "")
             if not lp:
                 continue
@@ -5409,6 +5422,23 @@ class FileManagerBackend(QObject):
         self._last_bg_hub_sync_ts = now_t
         self._bg_hub_sync_in_flight = True
 
+        def _make_baseline_sig():
+            cw_sig = []
+            nu_sig = []
+            for sec in (self._media_hub_sections or []):
+                sid = sec.get("id")
+                if sid == "continue_watching":
+                    for it in sec.get("items") or []:
+                        p = os.path.abspath(str(it.get("path") or ""))
+                        if p:
+                            cw_sig.append((p, round(float(it.get("progress", 0.0) or 0.0), 3), bool(it.get("is_watched", False))))
+                elif sid == "next_up":
+                    for it in sec.get("items") or []:
+                        p = os.path.abspath(str(it.get("path") or ""))
+                        if p:
+                            nu_sig.append(p)
+            return (tuple(sorted(cw_sig)), tuple(sorted(nu_sig)))
+
         def _bg_sync():
             changed = False
             try:
@@ -5419,16 +5449,70 @@ class FileManagerBackend(QObject):
                         self.jf_signals.folderMetadataReady.emit(os.path.dirname(loc_p), {loc_p: meta})
                     self._broadcast_shared_cache_invalidation(cleared_paths=list(updated_posters.keys()), full_clear=False)
 
+                self._last_internal_progress_ts = time.time()
                 resume_items = self.jf_bridge.fetch_resume_items_sync()
+                self._last_internal_progress_ts = time.time()
+                try:
+                    if self.config_mgr.progress_file.exists():
+                        self._last_progress_file_mtime = self.config_mgr.progress_file.stat().st_mtime
+                except OSError:
+                    pass
                 next_items = self.jf_bridge.fetch_next_up_items_sync()
-                sig = (
-                    tuple(sorted((p, round(float((m or {}).get("progress", 0.0) or 0.0), 3), bool((m or {}).get("watched", False))) for p, m in (resume_items or []))),
-                    tuple(sorted(p for p, _ in (next_items or []))),
-                )
+
+                hidden_map = dict(self.config_mgr.get("media_hub_hidden", {}) or {})
+
+                def _is_hidden_now(norm_p: str, cur_prog: float, cur_pos: float) -> bool:
+                    rec = hidden_map.get(norm_p)
+                    if not isinstance(rec, dict):
+                        return False
+                    saved_prog = float(rec.get("progress", 0.0) or 0.0)
+                    saved_pos = float(rec.get("position", 0.0) or 0.0)
+                    return abs(cur_prog - saved_prog) < 0.015 and abs(cur_pos - saved_pos) < 15.0
+
+                cw_sig = []
+                seen_cw = set()
+                for p, m in (resume_items or []):
+                    norm_p = os.path.abspath(str(p))
+                    md = m or {}
+                    prog = float(md.get("progress", 0.0) or 0.0)
+                    pos = float(md.get("position", 0.0) or 0.0)
+                    watched = bool(md.get("watched", False))
+                    if watched or (prog <= 0.01 and pos <= 10.0) or prog >= 0.92:
+                        continue
+                    if _is_hidden_now(norm_p, prog, pos):
+                        continue
+                    seen_cw.add(norm_p)
+                    cw_sig.append((norm_p, round(prog, 3), watched))
+
+                nu_sig = []
+                for p, m in (next_items or []):
+                    norm_p = os.path.abspath(str(p))
+                    if norm_p in seen_cw:
+                        continue
+                    md = m or {}
+                    p_info = self.config_mgr.get_media_progress(norm_p)
+                    cur_prog = float(p_info.get("progress", md.get("progress", 0.0)) or 0.0)
+                    cur_pos = float(p_info.get("position", md.get("position", 0.0)) or 0.0)
+                    if bool(md.get("watched", False) or p_info.get("watched", False) or cur_prog >= 0.90):
+                        continue
+                    if _is_hidden_now(norm_p, cur_prog, cur_pos):
+                        continue
+                    nu_sig.append(norm_p)
+
+                sig = (tuple(sorted(cw_sig)), tuple(sorted(nu_sig)))
                 prev_sig = getattr(self, "_last_bg_hub_sig", None)
-                self._last_bg_hub_sig = sig
-                if force_poster_sync or (prev_sig is not None and sig != prev_sig) or (prev_sig is None and (resume_items or next_items)):
+                if prev_sig is None:
+                    base_cw, base_nu = _make_baseline_sig()
+                    # Compare only whether any visible Jellyfin resume/next-up item differs from the baseline
+                    base_cw_map = {p: (pr, w) for p, pr, w in base_cw}
+                    cw_diff = any(base_cw_map.get(p) != (pr, w) for p, pr, w in sig[0])
+                    base_nu_set = set(base_nu)
+                    nu_diff = any(p not in base_nu_set for p in sig[1])
+                    if force_poster_sync or cw_diff or nu_diff:
+                        changed = True
+                elif force_poster_sync or (sig != prev_sig):
                     changed = True
+                self._last_bg_hub_sig = sig
             except Exception:
                 pass
             finally:
@@ -5442,21 +5526,30 @@ class FileManagerBackend(QObject):
     @Slot()
     @Slot(bool)
     def refreshMediaHub(self, force_poster_sync: bool = False):
-        self._merge_aetherview_tracker_into_progress()
+        if not self._launched_as_mediahub or bool(self.config_mgr.get("show_manga_in_media_hub", True)):
+            self._merge_aetherview_tracker_into_progress()
+        is_initial_build = not bool(self._media_hub_sections)
         if self._media_hub_build_in_flight:
             self._media_hub_rebuild_pending = True
             return
         self._media_hub_build_in_flight = True
         self._media_hub_rebuild_pending = False
         # Do NOT emit mediaHubDataChanged before MediaHubBuilderTask finishes, to prevent QML full-window redraw flashing!
-        if not self._media_hub_sections and not self._is_loading_media_hub:
+        if is_initial_build and not self._is_loading_media_hub:
             self._is_loading_media_hub = True
             self.mediaHubDataChanged.emit()
         # Always paint INSTANTLY from local cache first (< 0.1s), then sync Jellyfin asynchronously in background!
         task = MediaHubBuilderTask(self, self.signals, force_poster_sync=False, skip_network=True)
         self.thread_pool.start(task)
         if self.jf_bridge.is_enabled and not self._anonymous_mode:
-            self._trigger_background_mediahub_sync(force_poster_sync=force_poster_sync)
+            if is_initial_build and not force_poster_sync:
+                QTimer.singleShot(
+                    1800,
+                    lambda: self._trigger_background_mediahub_sync(force_poster_sync=False)
+                    if str(self._current_path) == "mediahub://" else None
+                )
+            else:
+                self._trigger_background_mediahub_sync(force_poster_sync=force_poster_sync)
 
     def _on_media_hub_sections_ready(self, sections: list):
         self._media_hub_build_in_flight = False
@@ -5628,6 +5721,8 @@ class FileManagerBackend(QObject):
                     for lib in libs:
                         if budget <= 0:
                             break
+                        if lib.get("mode") in ("manga", "novels"):
+                            continue
                         lp = lib.get("path", "")
                         is_mov = (lib.get("mode") == "movies")
                         if not lp or not os.path.isdir(lp):
@@ -5660,10 +5755,27 @@ class FileManagerBackend(QObject):
 
                     any_hydrated = False
                     for folder_p, items_batch in missing_batches.items():
+                        prev_snapshot = {
+                            it["path"]: (
+                                str((self.jf_bridge.get_cached_item(it["path"]) or {}).get("poster") or ""),
+                                str((self.jf_bridge.get_cached_item(it["path"]) or {}).get("title") or ""),
+                            )
+                            for it in items_batch
+                        }
                         res = self.jf_bridge.sync_directory_items_sync(folder_p, items_batch)
                         if res:
-                            any_hydrated = True
-                            self.jf_signals.folderMetadataReady.emit(folder_p, res)
+                            meaningful = {}
+                            for p_k, meta_v in res.items():
+                                if not isinstance(meta_v, dict):
+                                    continue
+                                old_p, old_t = prev_snapshot.get(p_k, ("", ""))
+                                new_p = str(meta_v.get("poster") or "")
+                                new_t = str(meta_v.get("title") or "")
+                                if (new_p and new_p != old_p) or (new_t and new_t != old_t):
+                                    meaningful[p_k] = meta_v
+                            if meaningful:
+                                any_hydrated = True
+                                self.jf_signals.folderMetadataReady.emit(folder_p, meaningful)
 
                     if any_hydrated:
                         self.signals.requestRefresh.emit()
@@ -6919,6 +7031,10 @@ class FileManagerBackend(QObject):
             sz = self.config_mgr.get_cache_size_bytes()
             self.signals.cacheSizeCalculated.emit(self._format_size(sz))
         self._run_bg_task(_calc)
+
+    @Slot()
+    def refreshCacheSize(self):
+        self._refresh_cache_size_async()
 
     @Property(str, notify=cacheSizeChanged)
     def currentCacheSize(self):
@@ -9048,7 +9164,10 @@ class FileManagerBackend(QObject):
     def getMediaHubLinkCandidates(self) -> list:
         candidates = []
         seen = set()
+        show_manga = bool(self.config_mgr.get("show_manga_in_media_hub", True))
         for lib in self.getMediaLibraries():
+            if not show_manga and lib.get("mode") in ("manga", "novels"):
+                continue
             lp = lib.get("path", "")
             if not lp or not os.path.isdir(lp):
                 continue

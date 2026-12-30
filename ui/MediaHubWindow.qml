@@ -744,7 +744,9 @@ ApplicationWindow {
                                     Component.onCompleted: {
                                         if (!backend || !model.path || model.is_airing_card) return
                                         if (model.is_dir) {
-                                            backend.requestFolderPreview(model.path)
+                                            if ((!model.poster || model.poster === "") && (!model.folder_previews || model.folder_previews.length === 0)) {
+                                                backend.requestFolderPreview(model.path)
+                                            }
                                         } else if (!model.thumb || model.thumb === "") {
                                             backend.requestItemThumbnail(model.path)
                                         }
@@ -2223,7 +2225,9 @@ ApplicationWindow {
                         Component.onCompleted: {
                             if (!backend || !model.path) return
                             if (model.is_dir) {
-                                backend.requestFolderPreview(model.path)
+                                if ((!model.poster || model.poster === "") && (!model.folder_previews || model.folder_previews.length === 0)) {
+                                    backend.requestFolderPreview(model.path)
+                                }
                             } else {
                                 if (!model.thumb || model.thumb === "") {
                                     backend.requestItemThumbnail(model.path)

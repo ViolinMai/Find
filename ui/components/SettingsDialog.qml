@@ -20,6 +20,12 @@ Dialog {
         root.currentCategory = 2
         root.open()
     }
+
+    onVisibleChanged: {
+        if (visible && backend) {
+            backend.refreshCacheSize()
+        }
+    }
     property var hiddenItemsList: backend ? backend.getHiddenSidebarItems() : []
     property var customQAList: backend ? backend.getAllCustomQuickAccess() : []
     property var favoritesList: backend ? backend.getFavorites() : []
@@ -1460,13 +1466,13 @@ Dialog {
                                 Layout.fillWidth: true
                                 spacing: 2
                                 Text {
-                                    text: "Show Manga in Media Hub (--mh)"
+                                    text: "Show Manga & Novels in Media Hub (--mh)"
                                     color: Theme.textPrimary
                                     font.pixelSize: Theme.fontSizeNormal
                                     font.bold: true
                                 }
                                 Text {
-                                    text: "When disabled, manga progress and series appear only in AetherView and Find's file browser"
+                                    text: "When disabled, manga, manhua, and novels appear only in AetherView and Find's file browser"
                                     color: Theme.textTertiary
                                     font.pixelSize: Theme.fontSizeSmall
                                 }

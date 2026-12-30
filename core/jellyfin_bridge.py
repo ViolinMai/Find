@@ -1071,8 +1071,9 @@ class JellyfinBridge:
 
     def refresh_all_posters_sync(self, force: bool = False) -> dict:
         """
-        Lightweight single-request check of Jellyfin ImageTags/BackdropImageTags for all Series & Movies.
+        Lightweight single-request check of Jellyfin ImageTags/BackdropImageTags for all Series, Movies & Seasons.
         Re-downloads only posters/backdrops whose tag changed on the server (or all if force=True).
+        Supports cross-mount path matching (Docker /media/... vs host /mnt/storage/...) and Season poster fallback.
         """
         self.reload_cache_from_disk()
         if not self._can_attempt_network():
@@ -1089,9 +1090,9 @@ class JellyfinBridge:
             res = self.session.get(
                 f"{self.api_url}/Users/{uid}/Items",
                 params={
-                    "IncludeItemTypes": "Series,Movie",
+                    "IncludeItemTypes": "Series,Movie,Season",
                     "Recursive": "true",
-                    "Fields": "ImageTags,BackdropImageTags,ParentBackdropImageTags,Path,Name,OriginalTitle",
+                    "Fields": "ImageTags,BackdropImageTags,ParentBackdropImageTags,Path,Name,OriginalTitle,SeriesId",
                     "Limit": 2500
                 },
                 timeout=6.0
@@ -1102,13 +1103,48 @@ class JellyfinBridge:
             items = res.json().get("Items", [])
             by_id = {}
             by_path = {}
+            by_name_key = {}
+            season_primary_by_series = {}
+
+            def _put_name_key(key: str, item_obj: dict):
+                if not key:
+                    return
+                prev = by_name_key.get(key)
+                if prev is None:
+                    by_name_key[key] = item_obj
+                    return
+                prev_has_img = bool((prev.get("ImageTags") or {}).get("Primary"))
+                cur_has_img = bool((item_obj.get("ImageTags") or {}).get("Primary"))
+                prev_is_series = (str(prev.get("Type") or "") == "Series")
+                cur_is_series = (str(item_obj.get("Type") or "") == "Series")
+                # Prefer items that have a Primary image, then prefer Series over Movie
+                if (cur_has_img and not prev_has_img) or (cur_has_img == prev_has_img and cur_is_series and not prev_is_series):
+                    by_name_key[key] = item_obj
+
             for itm in items:
+                itype = str(itm.get("Type") or "")
                 iid = str(itm.get("Id") or "")
+                img_tags = itm.get("ImageTags") or {}
+                if itype == "Season":
+                    sid = str(itm.get("SeriesId") or "")
+                    p_tag = str(img_tags.get("Primary") or "")
+                    if sid and iid and p_tag and sid not in season_primary_by_series:
+                        season_primary_by_series[sid] = (iid, p_tag)
+                    continue
+                if itype not in ("Series", "Movie"):
+                    continue
                 if iid:
                     by_id[iid] = itm
                 sp = str(itm.get("Path") or "").strip()
                 if sp:
                     by_path[os.path.abspath(sp)] = itm
+                    sp_base = Path(sp).name
+                    _put_name_key(self._normalize_match_key(sp_base, strip_season=False), itm)
+                    _put_name_key(self._normalize_match_key(sp_base, strip_season=True), itm)
+                for raw_field in (itm.get("Name"), itm.get("OriginalTitle")):
+                    if raw_field:
+                        _put_name_key(self._normalize_match_key(str(raw_field), strip_season=False), itm)
+                        _put_name_key(self._normalize_match_key(str(raw_field), strip_season=True), itm)
 
             changed_any = False
             for loc_p, meta in list(self._path_map.items()):
@@ -1117,25 +1153,41 @@ class JellyfinBridge:
                 iid = str(meta.get("item_id") or "")
                 itm = by_id.get(iid) or by_path.get(os.path.abspath(loc_p))
                 if not itm:
+                    meta_type = str(meta.get("item_type") or "")
+                    if meta_type in ("Series", "Movie") or os.path.isdir(loc_p):
+                        loc_base = Path(loc_p).name
+                        k_full = self._normalize_match_key(loc_base, strip_season=False)
+                        k_base = self._normalize_match_key(loc_base, strip_season=True)
+                        itm = by_name_key.get(k_full) or by_name_key.get(k_base)
+                if not itm:
                     continue
                 if str(itm.get("Type") or "") not in ("Series", "Movie"):
                     continue
                 srv_id = str(itm.get("Id") or iid)
+                if srv_id and srv_id != iid:
+                    meta["item_id"] = srv_id
+                    changed_any = True
                 img_tags = itm.get("ImageTags") or {}
                 srv_p_tag = str(img_tags.get("Primary") or "")
+                poster_fetch_id = srv_id
+                poster_fetch_tag = srv_p_tag
+                if not poster_fetch_tag and srv_id in season_primary_by_series:
+                    poster_fetch_id, poster_fetch_tag = season_primary_by_series[srv_id]
                 bd_tags = itm.get("BackdropImageTags") or itm.get("ParentBackdropImageTags") or []
                 srv_b_tag = str(bd_tags[0] or "") if bd_tags else ""
 
                 old_p = str(meta.get("poster") or "")
                 old_p_tag = str(meta.get("poster_tag") or "")
                 poster_exists = bool(old_p and os.path.exists(old_p))
-                if not force and poster_exists and old_p_tag == "" and srv_p_tag:
+                if not force and poster_exists and old_p_tag == "" and poster_fetch_tag:
                     # Legacy entry already has a valid poster on disk — backfill tag without re-downloading!
-                    meta["poster_tag"] = srv_p_tag
+                    meta["poster_tag"] = poster_fetch_tag
                     changed_any = True
                     need_poster = False
                 else:
-                    need_poster = force or (not poster_exists) or (old_p_tag != "" and old_p_tag != srv_p_tag)
+                    need_poster = bool(poster_fetch_tag) and (
+                        force or (not poster_exists) or (old_p_tag != "" and old_p_tag != poster_fetch_tag)
+                    )
 
                 old_b = str(meta.get("backdrop") or "")
                 old_b_tag = str(meta.get("backdrop_tag") or "")
@@ -1149,14 +1201,15 @@ class JellyfinBridge:
 
                 if need_poster:
                     new_p = self._ensure_poster_cached(
-                        srv_id,
+                        poster_fetch_id,
+                        fallback_series_id=srv_id,
                         is_poster_target=True,
-                        poster_tag=srv_p_tag,
+                        poster_tag=poster_fetch_tag,
                         force_redownload=force
                     )
-                    if new_p:
+                    if new_p and os.path.exists(new_p):
                         meta["poster"] = new_p
-                        meta["poster_tag"] = srv_p_tag
+                        meta["poster_tag"] = poster_fetch_tag
                         meta["updated_ts"] = now_t
                         updated[loc_p] = meta
                         changed_any = True
@@ -1166,7 +1219,7 @@ class JellyfinBridge:
                         backdrop_tag=srv_b_tag,
                         force_redownload=force
                     )
-                    if new_b:
+                    if new_b and os.path.exists(new_b):
                         meta["backdrop"] = new_b
                         meta["backdrop_tag"] = srv_b_tag
                         meta["updated_ts"] = now_t
@@ -1426,6 +1479,17 @@ class JellyfinBridge:
                                 matched_results[sub_abs] = cached_existing
                                 continue
                             sub_meta = self._extract_item_metadata(matched_sh, fetch_poster=True)
+                            if cached_existing:
+                                if not sub_meta.get("poster"):
+                                    old_p = str(cached_existing.get("poster") or "")
+                                    if old_p and os.path.exists(old_p):
+                                        sub_meta["poster"] = old_p
+                                        sub_meta["poster_tag"] = str(cached_existing.get("poster_tag") or "")
+                                if not sub_meta.get("backdrop"):
+                                    old_b = str(cached_existing.get("backdrop") or "")
+                                    if old_b and os.path.exists(old_b):
+                                        sub_meta["backdrop"] = old_b
+                                        sub_meta["backdrop_tag"] = str(cached_existing.get("backdrop_tag") or "")
                             self._path_map[sub_abs] = sub_meta
                             matched_results[sub_abs] = sub_meta
                         else:
@@ -2330,23 +2394,40 @@ class JellyfinBridge:
                 timeout=4.0
             )
             if res.status_code == 200:
+                progress_dirty = False
                 for itm in res.json().get("Items", []):
                     loc_path = self.resolve_server_item_to_local_path(itm)
                     if not loc_path or not os.path.exists(loc_path):
                         continue
                     meta = self._extract_item_metadata(itm, fetch_poster=True)
                     self._path_map[loc_path] = meta
-                    srv_ts = float(meta.get("server_updated_at", 0.0) or time.time())
+                    raw_srv_ts = float(meta.get("server_updated_at", 0.0) or 0.0)
                     local_prog = self.config_mgr.get_media_progress(loc_path)
-                    if srv_ts > float(local_prog.get("updated_at", 0.0) or 0.0) + 2.0:
+                    local_ts = float(local_prog.get("updated_at", 0.0) or 0.0)
+                    local_pos = float(local_prog.get("position", 0.0) or 0.0)
+                    local_watched = bool(local_prog.get("watched", False))
+                    srv_pos = float(meta.get("position", 0.0) or 0.0)
+                    srv_watched = bool(meta.get("watched", False))
+                    pos_diff = abs(local_pos - srv_pos) >= 5.0
+                    watched_diff = (local_watched != srv_watched)
+                    should_update = (
+                        (raw_srv_ts > 0.0 and raw_srv_ts > local_ts + 2.0)
+                        or (raw_srv_ts == 0.0 and (pos_diff or watched_diff))
+                    )
+                    if should_update:
+                        effective_ts = raw_srv_ts if raw_srv_ts > 0.0 else time.time()
                         self.config_mgr.set_media_progress(
                             loc_path,
                             meta["position"],
                             meta["duration"] if meta["duration"] > 0 else 100.0,
                             watched=meta["watched"],
-                            updated_at=srv_ts
+                            updated_at=effective_ts,
+                            save=False,
                         )
+                        progress_dirty = True
                     out.append((loc_path, meta))
+                if progress_dirty:
+                    self.config_mgr.save_progress()
                 if out:
                     self.save_cache()
         except Exception:

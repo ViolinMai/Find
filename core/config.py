@@ -421,7 +421,7 @@ class ConfigManager:
             return {**default_entry, **saved}
         return default_entry
 
-    def set_media_progress(self, file_path: str, position: float, duration: float, watched: bool = None, ext_sub: str = None, updated_at: float = None):
+    def set_media_progress(self, file_path: str, position: float, duration: float, watched: bool = None, ext_sub: str = None, updated_at: float = None, save: bool = True):
         import time as _time
         prev = self.get_media_progress(file_path)
         prog = 0.0
@@ -441,7 +441,8 @@ class ConfigManager:
             "ext_sub": str(sub_to_save or ""),
             "updated_at": round(ts_val, 2)
         }
-        self.save_progress()
+        if save:
+            self.save_progress()
         return self._progress[file_path]
 
     def set_media_external_sub(self, file_path: str, ext_sub_path: str):
@@ -566,6 +567,29 @@ class ConfigManager:
         }
         self.set("subfolder_cascade_views", cascades)
 
+    def _is_excluded_from_cache_budget(self, p: Path) -> bool:
+        try:
+            rel = p.relative_to(self.cache_dir)
+        except ValueError:
+            return False
+        parts = rel.parts
+        if not parts:
+            return False
+        if parts[0] == "mpv_shaders":
+            return True
+        if len(parts) > 1:
+            return False
+        name = parts[0]
+        if name in (
+            "index_cache.json",
+            "index_cache.bin",
+            "thumb_manifest.json",
+            "thumb_manifest.json.lock",
+            "folder_previews_cache.json",
+        ):
+            return True
+        return name.endswith(".log") or ".log." in name or name.endswith(".conf")
+
     def get_cache_size_bytes(self):
         if rust_bridge.HAS_RUST_CORE:
             try:
@@ -575,7 +599,7 @@ class ConfigManager:
         total = 0
         try:
             for p in self.cache_dir.rglob("*"):
-                if p.is_file():
+                if p.is_file() and not self._is_excluded_from_cache_budget(p):
                     total += p.stat().st_size
         except Exception:
             pass
@@ -596,7 +620,7 @@ class ConfigManager:
         if force_all:
             for p in self.cache_dir.rglob("*"):
                 try:
-                    if p.is_file() and p.name != "index_cache.json":
+                    if p.is_file() and not self._is_excluded_from_cache_budget(p):
                         p.unlink()
                 except Exception:
                     pass
@@ -661,7 +685,7 @@ class ConfigManager:
                         src_path = str(meta.get("src") or "")
                         parent_dir = os.path.dirname(src_path) if src_path else ""
                         folder_visits = int(visit_counts.get(parent_dir, 0) or 0)
-                        files.append((p, folder_visits, last_used, st.st_size, True))
+                        files.append((p, 0, folder_visits, last_used, st.st_size, True))
                     except OSError:
                         pass
 
@@ -675,14 +699,14 @@ class ConfigManager:
                             last_used = st.st_mtime
                             if (now_ts - last_used) < 3600:
                                 continue
-                            files.append((p, 0, last_used, st.st_size, False))
+                            files.append((p, 1, 0, last_used, st.st_size, False))
                         except OSError:
                             pass
 
         if total_cache_size > max_bytes and files:
-            files.sort(key=lambda x: (x[1], x[2]))
+            files.sort(key=lambda x: (x[1], x[2], x[3]))
             target_bytes = int(max_bytes * 0.88)
-            for p, _, _, sz, is_thumb in files:
+            for p, _, _, _, sz, is_thumb in files:
                 try:
                     p.unlink()
                     if is_thumb:

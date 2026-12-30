@@ -29,6 +29,7 @@ ApplicationWindow {
     readonly property bool isViewingEpisodeList: backend ? (backend.currentPath !== "mediahub://") : false
     readonly property bool isMovieLibraryFolder: backend ? (isViewingEpisodeList && backend.isMovieFolderView) : false
     property string activeMovieWorkPath: ""
+    property string forwardMovieWorkPath: ""
     property var currentMovieSummary: ({})
     readonly property bool isViewingMoviePage: activeMovieWorkPath !== ""
     property string activeToastText: ""
@@ -74,6 +75,7 @@ ApplicationWindow {
 
     function openMoviePage(moviePath) {
         if (!backend || !moviePath) return
+        forwardMovieWorkPath = ""
         activeMovieWorkPath = moviePath
         currentMovieSummary = backend.getMovieWorkSummary(moviePath)
     }
@@ -81,6 +83,28 @@ ApplicationWindow {
     function closeMoviePage() {
         activeMovieWorkPath = ""
         currentMovieSummary = ({})
+    }
+
+    function navigateBack() {
+        if (mhWindow.isViewingMoviePage) {
+            mhWindow.forwardMovieWorkPath = mhWindow.activeMovieWorkPath
+            mhWindow.closeMoviePage()
+        } else if (backend && backend.canGoBack) {
+            mhWindow.forwardMovieWorkPath = ""
+            backend.goBack()
+        } else if (mhWindow.isViewingEpisodeList && backend) {
+            backend.navigateTo("mediahub://")
+        }
+    }
+
+    function navigateForward() {
+        if (!mhWindow.isViewingMoviePage && mhWindow.forwardMovieWorkPath !== "") {
+            var mp = mhWindow.forwardMovieWorkPath
+            mhWindow.forwardMovieWorkPath = ""
+            mhWindow.openMoviePage(mp)
+        } else if (backend && backend.canGoForward) {
+            backend.goForward()
+        }
     }
 
     function refreshShowSummary() {
@@ -98,7 +122,7 @@ ApplicationWindow {
         if (backend) {
             if (backend.currentPath !== "mediahub://") {
                 backend.navigateTo("mediahub://")
-            } else {
+            } else if (backend.mediaHubSections.length === 0 && !backend.isLoadingMediaHub) {
                 backend.refreshMediaHub()
             }
         }
@@ -107,6 +131,7 @@ ApplicationWindow {
     Connections {
         target: backend
         function onCurrentPathChanged() {
+            mhWindow.forwardMovieWorkPath = ""
             mhWindow.closeMoviePage()
             mhWindow.refreshShowSummary()
         }
@@ -179,13 +204,17 @@ ApplicationWindow {
     Shortcut {
         sequence: "Backspace"
         context: Qt.WindowShortcut
-        onActivated: {
-            if (mhWindow.isViewingMoviePage) {
-                mhWindow.closeMoviePage()
-            } else if (mhWindow.isViewingEpisodeList && backend) {
-                backend.navigateTo("mediahub://")
-            }
-        }
+        onActivated: mhWindow.navigateBack()
+    }
+    Shortcut {
+        sequence: "Alt+Left"
+        context: Qt.WindowShortcut
+        onActivated: mhWindow.navigateBack()
+    }
+    Shortcut {
+        sequence: "Alt+Right"
+        context: Qt.WindowShortcut
+        onActivated: mhWindow.navigateForward()
     }
     Shortcut {
         sequences: ["F5", "Ctrl+R"]
@@ -209,6 +238,23 @@ ApplicationWindow {
     SettingsDialog {
         id: mhSettingsDialog
         mediaOnlyMode: true
+    }
+
+    MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.BackButton | Qt.ForwardButton
+        propagateComposedEvents: true
+        onClicked: function(mouse) {
+            var swapped = (typeof backend !== "undefined" && backend) ? Boolean(backend.swapMouseButtons) : false
+            var isBack = swapped ? (mouse.button === Qt.ForwardButton) : (mouse.button === Qt.BackButton)
+            if (isBack) {
+                mhWindow.navigateBack()
+                mouse.accepted = true
+            } else if (mouse.button === Qt.ForwardButton || (swapped && mouse.button === Qt.BackButton)) {
+                mhWindow.navigateForward()
+                mouse.accepted = true
+            }
+        }
     }
 
     Rectangle {
@@ -258,13 +304,14 @@ ApplicationWindow {
                 visible: false
                 layer.enabled: true
                 layer.smooth: true
+                layer.textureSize: Qt.size(480, 270)
 
                 Image {
                     id: bgImgA
                     anchors.fill: parent
                     fillMode: Image.PreserveAspectCrop
-                    sourceSize.width: 960
-                    sourceSize.height: 540
+                    sourceSize.width: 480
+                    sourceSize.height: 270
                     asynchronous: true
                     cache: false
                     smooth: true
@@ -276,8 +323,8 @@ ApplicationWindow {
                     id: bgImgB
                     anchors.fill: parent
                     fillMode: Image.PreserveAspectCrop
-                    sourceSize.width: 960
-                    sourceSize.height: 540
+                    sourceSize.width: 480
+                    sourceSize.height: 270
                     asynchronous: true
                     cache: false
                     smooth: true
@@ -292,7 +339,7 @@ ApplicationWindow {
                 blurEnabled: true
                 // Deep cinematic blur on work/movie page, subtle ambient blur on home hub
                 blur: (mhWindow.isViewingEpisodeList || mhWindow.isViewingMoviePage) ? 0.68 : 0.42
-                blurMax: (mhWindow.isViewingEpisodeList || mhWindow.isViewingMoviePage) ? 58 : 38
+                blurMax: (mhWindow.isViewingEpisodeList || mhWindow.isViewingMoviePage) ? 36 : 24
                 saturation: 0.95
                 brightness: (mhWindow.isViewingEpisodeList || mhWindow.isViewingMoviePage) ? -0.14 : -0.22
                 Behavior on blur { NumberAnimation { duration: 420; easing.type: Easing.OutCubic } }
@@ -363,13 +410,7 @@ ApplicationWindow {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                        if (mhWindow.isViewingMoviePage) {
-                            mhWindow.closeMoviePage()
-                        } else if (backend) {
-                            backend.navigateTo("mediahub://")
-                        }
-                    }
+                    onClicked: mhWindow.navigateBack()
                 }
             }
 
@@ -592,7 +633,14 @@ ApplicationWindow {
                 boundsBehavior: Flickable.StopAtBounds
 
                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                SmoothScroll { target: hubFlick; orientation: Qt.Vertical }
+                SmoothScroll {
+                    target: hubFlick
+                    orientation: Qt.Vertical
+                    baseStep: 300.0
+                    useMediaHubScale: true
+                    velocityBoostMax: 1.85
+                    animDuration: 165
+                }
 
                 ColumnLayout {
                     id: hubCol
@@ -670,7 +718,14 @@ ApplicationWindow {
                                 boundsBehavior: Flickable.StopAtBounds
                                 cacheBuffer: Math.round(420 * mhWindow.s)
                                 model: secRowLayout.cards_model
-                                SmoothScroll { target: cardsHView; orientation: Qt.Horizontal }
+                                SmoothScroll {
+                                    target: cardsHView
+                                    orientation: Qt.Horizontal
+                                    baseStep: 310.0
+                                    useMediaHubScale: true
+                                    velocityBoostMax: 1.75
+                                    animDuration: 160
+                                }
 
                                 delegate: Item {
                                     id: cardItemContainer
@@ -803,14 +858,14 @@ ApplicationWindow {
                                                         anchors.fill: parent
                                                         radius: artWrapper.artRadius
                                                         visible: false
-                                                        layer.enabled: true
+                                                        layer.enabled: hubFlick.visible
                                                         layer.smooth: true
                                                     }
 
                                                     Item {
                                                         id: maskedArtContent
                                                         anchors.fill: parent
-                                                        layer.enabled: true
+                                                        layer.enabled: hubFlick.visible
                                                         layer.smooth: true
                                                         layer.effect: MultiEffect {
                                                             maskEnabled: true
@@ -1142,6 +1197,15 @@ ApplicationWindow {
                 contentHeight: Math.max(height, movieHeroLayout.implicitHeight + Math.round(48 * mhWindow.s))
                 clip: true
                 boundsBehavior: Flickable.StopAtBounds
+
+                SmoothScroll {
+                    target: moviePageFlick
+                    orientation: Qt.Vertical
+                    baseStep: 260.0
+                    useMediaHubScale: true
+                    velocityBoostMax: 1.65
+                    animDuration: 160
+                }
 
                 Rectangle {
                     id: moviePageCard
@@ -1951,7 +2015,14 @@ ApplicationWindow {
                     model: visible && backend ? backend.files : null
 
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                    SmoothScroll { target: moviesCatalogGrid; orientation: Qt.Vertical }
+                    SmoothScroll {
+                        target: moviesCatalogGrid
+                        orientation: Qt.Vertical
+                        baseStep: 280.0
+                        useMediaHubScale: true
+                        velocityBoostMax: 1.85
+                        animDuration: 165
+                    }
 
                     Text {
                         anchors.centerIn: parent
@@ -2119,7 +2190,14 @@ ApplicationWindow {
                     model: visible && backend ? backend.files : null
 
                     ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
-                    SmoothScroll { target: episodesList; orientation: Qt.Vertical }
+                    SmoothScroll {
+                        target: episodesList
+                        orientation: Qt.Vertical
+                        baseStep: 260.0
+                        useMediaHubScale: true
+                        velocityBoostMax: 1.85
+                        animDuration: 165
+                    }
 
                     Text {
                         anchors.centerIn: parent

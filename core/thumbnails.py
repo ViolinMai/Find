@@ -479,6 +479,7 @@ class ThumbnailManager(QObject):
     folderPreviewReady = Signal(str, list)
     _internalThumbnailDone = Signal(str, str)
     _internalFolderPreviewDone = Signal(str, list)
+    _internalScheduleFolderCacheSave = Signal()
 
     def __init__(self, cache_dir: Path, parent=None):
         super().__init__(parent)
@@ -500,6 +501,7 @@ class ThumbnailManager(QObject):
         self._folder_cache_save_timer.timeout.connect(self._flush_folder_cache_to_disk)
         self._internalThumbnailDone.connect(self._on_thumb_task_done)
         self._internalFolderPreviewDone.connect(self._on_folder_task_done)
+        self._internalScheduleFolderCacheSave.connect(self._save_folder_cache_to_disk)
 
     def _load_folder_cache_from_disk(self) -> dict:
         if self._folder_cache_file.exists():
@@ -589,7 +591,16 @@ class ThumbnailManager(QObject):
         return ""
 
     def get_cached_folder_preview(self, folder_path: str):
-        return self.folder_cache.get(folder_path, [])
+        cached = self.folder_cache.get(folder_path, [])
+        if not cached:
+            return []
+        for entry in cached:
+            th = entry.get("thumb", "") if isinstance(entry, dict) else ""
+            if th and not os.path.exists(th):
+                self.folder_cache.pop(folder_path, None)
+                self._internalScheduleFolderCacheSave.emit()
+                return []
+        return cached
 
     def is_path_still_active(self, file_path: str) -> bool:
         return file_path in self.requested

@@ -10,9 +10,15 @@ Item {
     property int orientation: Qt.Vertical
     property real baseStep: 170.0
     property bool enableCtrlZoom: false
+    property bool useMediaHubScale: false
+    property real velocityBoostMax: 1.0
+    property int animDuration: 145
 
     readonly property bool isHoriz: orientation === Qt.Horizontal
     property real targetPos: 0.0
+    property real _lastWheelMs: 0.0
+    property int _lastWheelDir: 0
+    property int _wheelStreak: 0
 
     function stopScroll() {
         if (scrollAnim.running) {
@@ -71,7 +77,7 @@ Item {
         target: root.target
         property: root.isHoriz ? "contentX" : "contentY"
         to: root.targetPos
-        duration: 145
+        duration: root.animDuration
         easing.type: Easing.OutCubic
     }
 
@@ -115,7 +121,7 @@ Item {
                            : (event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x)
 
             var mult = (typeof backend !== "undefined" && backend && backend.scrollSpeedMultiplier) ? backend.scrollSpeedMultiplier : 1.25
-            var scale = Theme.scaleFactor
+            var scale = root.useMediaHubScale ? Theme.mhScaleFactor : Theme.scaleFactor
 
             // High-precision touchpad pixelDelta: apply directly without artificial lag
             if (pxDelta !== 0 && Math.abs(pxDelta) < 120 && event.phase !== Qt.NoScrollPhase) {
@@ -133,8 +139,22 @@ Item {
 
             if (angDelta === 0) return
 
+            var boost = 1.0
+            if (root.velocityBoostMax > 1.0) {
+                var nowMs = Date.now()
+                var dir = angDelta > 0 ? 1 : -1
+                if (dir === root._lastWheelDir && (nowMs - root._lastWheelMs) < 165) {
+                    root._wheelStreak = Math.min(6, root._wheelStreak + 1)
+                } else {
+                    root._wheelStreak = 0
+                }
+                root._lastWheelMs = nowMs
+                root._lastWheelDir = dir
+                boost = Math.min(root.velocityBoostMax, 1.0 + root._wheelStreak * 0.22)
+            }
+
             var notches = angDelta / 120.0
-            var step = notches * (root.baseStep * scale * mult)
+            var step = notches * (root.baseStep * scale * mult * boost)
             var baseTarget = scrollAnim.running ? root.targetPos : curPos
             var newTarget = Math.max(0.0, Math.min(maxPos, baseTarget - step))
 

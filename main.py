@@ -238,8 +238,6 @@ def main():
     engine.addImportPath(str(qml_dir))
     target_qml = qml_dir / ("MediaHubWindow.qml" if is_mediahub_launch else "main.qml")
     engine.load(QUrl.fromLocalFile(str(target_qml)))
-    if is_mediahub_launch:
-        backend.navigateTo("mediahub://")
 
     if not engine.rootObjects():
         sys.exit(-1)

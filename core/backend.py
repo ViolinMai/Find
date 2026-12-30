@@ -3161,16 +3161,25 @@ class FileManagerBackend(QObject):
         self.watcher.directoryChanged.connect(self._on_dir_changed_externally)
 
         self.mounts_watcher = QFileSystemWatcher(self)
-        if os.path.exists("/proc/mounts"):
-            self.mounts_watcher.addPath("/proc/mounts")
-        for media_root in ("/run/media", f"/run/media/{os.environ.get('USER', '')}", "/media", "/mnt", "/dev/disk/by-uuid", "/dev/disk/by-label"):
-            if os.path.isdir(media_root):
-                self.mounts_watcher.addPath(media_root)
-        self.mounts_watcher.fileChanged.connect(self._on_mounts_changed)
-        self.mounts_watcher.directoryChanged.connect(self._on_mounts_changed)
+        if not self._launched_as_picker and not self._launched_as_mediahub:
+            if os.path.exists("/proc/mounts"):
+                self.mounts_watcher.addPath("/proc/mounts")
+            for media_root in ("/run/media", f"/run/media/{os.environ.get('USER', '')}", "/media", "/mnt", "/dev/disk/by-uuid", "/dev/disk/by-label"):
+                if os.path.isdir(media_root):
+                    self.mounts_watcher.addPath(media_root)
+            self.mounts_watcher.fileChanged.connect(self._on_mounts_changed)
+            self.mounts_watcher.directoryChanged.connect(self._on_mounts_changed)
 
         self._aetherview_tracker_file = Path.home() / ".local" / "share" / "aetherview" / "library_tracker.json"
         self._aetherview_tracker_mtime = 0.0
+        self._last_progress_file_mtime = 0.0
+        self._last_bg_hub_sync_ts = 0.0
+        self._last_bg_hub_sig = None
+        if self.config_mgr.progress_file.exists():
+            try:
+                self._last_progress_file_mtime = self.config_mgr.progress_file.stat().st_mtime
+            except OSError:
+                pass
         self.progress_watcher = QFileSystemWatcher(self)
         if not self._launched_as_picker:
             self._merge_aetherview_tracker_into_progress(force=True)
@@ -3199,29 +3208,34 @@ class FileManagerBackend(QObject):
             self.jf_auto_sync_timer.timeout.connect(self._on_auto_jellyfin_poll)
             self.jf_auto_sync_timer.start()
             if self._launched_as_mediahub:
-                QTimer.singleShot(2500, self._on_auto_jellyfin_poll)
+                QTimer.singleShot(8000, self._on_auto_jellyfin_poll)
 
             self.airing_timer = QTimer(self)
             self.airing_timer.setInterval(60000)
             self.airing_timer.timeout.connect(self._on_airing_minute_tick)
             self.airing_timer.start()
 
-            # Lightweight 10-second smart disk usage tracker
-            self.disk_tracker_timer = QTimer(self)
-            self.disk_tracker_timer.setInterval(10000)
-            self.disk_tracker_timer.timeout.connect(self._trigger_smart_disk_usage_check)
-            self.disk_tracker_timer.start()
+            if not self._launched_as_mediahub:
+                # Lightweight 10-second smart disk usage tracker
+                self.disk_tracker_timer = QTimer(self)
+                self.disk_tracker_timer.setInterval(10000)
+                self.disk_tracker_timer.timeout.connect(self._trigger_smart_disk_usage_check)
+                self.disk_tracker_timer.start()
 
         self.thumb_mgr = ThumbnailManager(self.config_mgr.cache_dir, self)
         self.thumb_mgr.thumbnailReady.connect(self._on_thumbnail_ready)
         self.thumb_mgr.folderPreviewReady.connect(self._on_folder_preview_ready)
 
-        self.search_mgr = SearchManager(self.config_mgr.cache_dir, self, load_on_init=not self._launched_as_picker)
+        self.search_mgr = SearchManager(
+            self.config_mgr.cache_dir,
+            self,
+            load_on_init=(not self._launched_as_picker and not self._launched_as_mediahub),
+        )
         self.search_mgr.searchResultsReady.connect(self._on_search_results_ready)
 
         self.load_directory(self._current_path)
 
-        if not self._launched_as_picker:
+        if not self._launched_as_picker and not self._launched_as_mediahub:
             self._refresh_cache_size_async()
             QThreadPool.globalInstance().start(self.config_mgr.clean_cache)
             QThreadPool.globalInstance().start(lambda: self.search_mgr.build_incremental_index(self._get_indexable_roots()))
@@ -4800,18 +4814,34 @@ class FileManagerBackend(QObject):
         if changed:
             self._last_internal_progress_ts = time.time()
             self.config_mgr.save_progress()
+            try:
+                self._last_progress_file_mtime = self.config_mgr.progress_file.stat().st_mtime
+            except OSError:
+                pass
         return changed
 
-    def _on_progress_dir_changed_externally(self, _dir_path: str):
+    def _on_progress_dir_changed_externally(self, dir_path: str):
         p_str = str(self.config_mgr.progress_file)
-        if os.path.exists(p_str) and p_str not in self.progress_watcher.files():
-            self.progress_watcher.addPath(p_str)
-            self._on_progress_file_changed_externally(p_str)
+        if os.path.exists(p_str):
+            if p_str not in self.progress_watcher.files():
+                self.progress_watcher.addPath(p_str)
+            try:
+                cur_mt = os.path.getmtime(p_str)
+            except OSError:
+                cur_mt = 0.0
+            if cur_mt != self._last_progress_file_mtime and (time.time() - getattr(self, "_last_internal_progress_ts", 0.0)) >= 1.8:
+                self._on_progress_file_changed_externally(p_str)
         av_str = str(getattr(self, "_aetherview_tracker_file", ""))
         if av_str and os.path.exists(av_str):
             if av_str not in self.progress_watcher.files():
                 self.progress_watcher.addPath(av_str)
-            self._progress_reload_debounce.start()
+            if dir_path and os.path.abspath(dir_path) == os.path.abspath(str(self._aetherview_tracker_file.parent)):
+                try:
+                    av_mt = os.path.getmtime(av_str)
+                except OSError:
+                    av_mt = 0.0
+                if av_mt != self._aetherview_tracker_mtime:
+                    self._progress_reload_debounce.start()
         jf_str = str(self.jf_bridge.cache_file)
         if os.path.exists(jf_str) and jf_str not in self.progress_watcher.files():
             self.progress_watcher.addPath(jf_str)
@@ -4834,14 +4864,29 @@ class FileManagerBackend(QObject):
                 self.refreshMediaHub()
             return
         if path_str == str(getattr(self, "_aetherview_tracker_file", "")):
-            self._progress_reload_debounce.start()
+            try:
+                av_mt = os.path.getmtime(path_str)
+            except OSError:
+                return
+            if av_mt != self._aetherview_tracker_mtime:
+                self._progress_reload_debounce.start()
             return
         if (time.time() - getattr(self, "_last_internal_progress_ts", 0.0)) < 1.8:
+            return
+        try:
+            cur_mt = os.path.getmtime(path_str)
+        except OSError:
+            return
+        if cur_mt == self._last_progress_file_mtime:
             return
         self._progress_reload_debounce.start()
 
     def _apply_debounced_progress_reload(self):
         self.config_mgr.reload_progress_from_disk()
+        try:
+            self._last_progress_file_mtime = self.config_mgr.progress_file.stat().st_mtime
+        except OSError:
+            pass
         self._merge_aetherview_tracker_into_progress()
         if str(self._current_path) == "mediahub://":
             self.refreshMediaHub()
@@ -5358,6 +5403,10 @@ class FileManagerBackend(QObject):
     def _trigger_background_mediahub_sync(self, force_poster_sync: bool = False):
         if getattr(self, "_bg_hub_sync_in_flight", False) or not self.jf_bridge.is_enabled or self._anonymous_mode:
             return
+        now_t = time.time()
+        if not force_poster_sync and (now_t - getattr(self, "_last_bg_hub_sync_ts", 0.0)) < 20.0:
+            return
+        self._last_bg_hub_sync_ts = now_t
         self._bg_hub_sync_in_flight = True
 
         def _bg_sync():
@@ -5372,7 +5421,13 @@ class FileManagerBackend(QObject):
 
                 resume_items = self.jf_bridge.fetch_resume_items_sync()
                 next_items = self.jf_bridge.fetch_next_up_items_sync()
-                if resume_items or next_items or force_poster_sync:
+                sig = (
+                    tuple(sorted((p, round(float((m or {}).get("progress", 0.0) or 0.0), 3), bool((m or {}).get("watched", False))) for p, m in (resume_items or []))),
+                    tuple(sorted(p for p, _ in (next_items or []))),
+                )
+                prev_sig = getattr(self, "_last_bg_hub_sig", None)
+                self._last_bg_hub_sig = sig
+                if force_poster_sync or (prev_sig is not None and sig != prev_sig) or (prev_sig is None and (resume_items or next_items)):
                     changed = True
             except Exception:
                 pass

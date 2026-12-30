@@ -32,6 +32,7 @@ from core.portal_service import SystemIntegrationBridge, install_desktop_and_set
 from core.jellyfin_bridge import JellyfinBridge, JellyfinSignals, JellyfinFolderSyncTask, post_jellyfin_playback_event
 from core.airing_tracker import AiringTracker
 from core.debug_profiler import PERF
+from core import rust_bridge
 
 import pwd
 import grp
@@ -505,6 +506,13 @@ class IconGalleryScannerTask(QRunnable):
         self.signals = signals
 
     def run(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                icons = rust_bridge.scan_icon_gallery(self.root_dirs, self.search_filter, 600)
+                self.signals.iconGalleryReady.emit(icons)
+                return
+            except Exception:
+                pass
         icons = []
         seen = set()
         valid_exts = {".svg", ".png", ".ico", ".webp"}
@@ -652,7 +660,16 @@ class ArchiveTask(QRunnable):
                 if res.returncode != 0:
                     raise RuntimeError(res.stderr.strip() or res.stdout.strip() or "7z failed")
             elif self.archive_format == "zip":
-                if self.password:
+                if not self.password and rust_bridge.HAS_RUST_CORE:
+                    self.signals.archiveProgress.emit(0.25, f"Compressing {self.dest_archive_path.name}...")
+                    rust_bridge.create_archive(
+                        [str(p) for p in self.target_paths],
+                        str(self.dest_archive_path),
+                        "zip",
+                        self.compression_level,
+                    )
+                    self.signals.archiveProgress.emit(1.0, f"Created {self.dest_archive_path.name}")
+                elif self.password:
                     if shutil.which("7z"):
                         cmd = [
                             "7z", "a", "-tzip", "-mem=AES256",
@@ -687,18 +704,28 @@ class ArchiveTask(QRunnable):
                             processed += 1
                             self.signals.archiveProgress.emit(processed / total_items, f"Compressing {f_path.name}")
             else:
-                mode_str = "w:xz" if self.archive_format == "tar.xz" else "w:gz"
-                with tarfile.open(str(self.dest_archive_path), mode_str) as tf:
-                    for d_path, rel_arc in empty_dirs:
-                        if d_path.exists():
-                            tf.add(str(d_path), arcname=rel_arc, recursive=False)
-                        processed += 1
-                        self.signals.archiveProgress.emit(processed / total_items, f"Packing {rel_arc}")
-                    for f_path, rel_arc in file_items:
-                        if f_path.exists():
-                            tf.add(str(f_path), arcname=rel_arc, recursive=False)
-                        processed += 1
-                        self.signals.archiveProgress.emit(processed / total_items, f"Compressing {f_path.name}")
+                if rust_bridge.HAS_RUST_CORE and self.archive_format in ("tar.gz", "tar.xz"):
+                    self.signals.archiveProgress.emit(0.25, f"Compressing {self.dest_archive_path.name}...")
+                    rust_bridge.create_archive(
+                        [str(p) for p in self.target_paths],
+                        str(self.dest_archive_path),
+                        self.archive_format,
+                        self.compression_level,
+                    )
+                    self.signals.archiveProgress.emit(1.0, f"Created {self.dest_archive_path.name}")
+                else:
+                    mode_str = "w:xz" if self.archive_format == "tar.xz" else "w:gz"
+                    with tarfile.open(str(self.dest_archive_path), mode_str) as tf:
+                        for d_path, rel_arc in empty_dirs:
+                            if d_path.exists():
+                                tf.add(str(d_path), arcname=rel_arc, recursive=False)
+                            processed += 1
+                            self.signals.archiveProgress.emit(processed / total_items, f"Packing {rel_arc}")
+                        for f_path, rel_arc in file_items:
+                            if f_path.exists():
+                                tf.add(str(f_path), arcname=rel_arc, recursive=False)
+                            processed += 1
+                            self.signals.archiveProgress.emit(processed / total_items, f"Compressing {f_path.name}")
 
             enc_tag = " 🔒" if self.password else ""
             self.signals.archiveFinished.emit(True, f"✔ Created archive{enc_tag}: {self.dest_archive_path.name}", [str(self.dest_archive_path)])
@@ -747,6 +774,34 @@ class ExtractTask(QRunnable):
             name_lower = self.archive_path.name.lower()
             self.signals.archiveProgress.emit(0.05, f"Extracting {self.archive_path.name}...")
 
+            if rust_bridge.HAS_RUST_CORE and not self.password and (
+                name_lower.endswith(".zip")
+                or any(name_lower.endswith(x) for x in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+            ):
+                try:
+                    self.signals.archiveProgress.emit(0.25, f"Extracting {self.archive_path.name}...")
+                    rust_bridge.extract_archive(str(self.archive_path), str(self.dest_dir))
+                    created_paths = []
+                    try:
+                        for p in self.dest_dir.iterdir():
+                            if p.name not in pre_existing:
+                                created_paths.append(os.path.abspath(str(p)))
+                    except OSError:
+                        pass
+                    if not created_paths and os.path.abspath(str(self.dest_dir)) != os.path.abspath(str(self.archive_path.parent)):
+                        created_paths = [os.path.abspath(str(self.dest_dir))]
+                    self.signals.archiveFinished.emit(True, f"✔ Extracted to {self.dest_dir.name}", created_paths)
+                    return
+                except Exception as r_err:
+                    if "ENCRYPTED_ZIP" in str(r_err):
+                        self.signals.archiveFinished.emit(False, "", [])
+                        self.signals.archivePasswordRequired.emit(
+                            str(self.archive_path), self.mode, str(self.dest_dir),
+                            "This ZIP archive is password-protected."
+                        )
+                        return
+                    if "Blocked unsafe" in str(r_err):
+                        raise
             if zipfile.is_zipfile(str(self.archive_path)):
                 try:
                     zf_ctx = zipfile.ZipFile(str(self.archive_path), "r", metadata_encoding="cp1256")
@@ -1182,6 +1237,81 @@ class DirectoryLoaderTask(QRunnable):
         now_ts = time.time()
         seven_days_sec = 7 * 86400
 
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                cfg_mgr = getattr(self.get_progress_func, "__self__", None)
+                defaults = (cfg_mgr.get("default_type_icons", {}) or {}) if cfg_mgr is not None else {}
+                custom_ext = (cfg_mgr.get("custom_extension_icons", {}) or {}) if cfg_mgr is not None else {}
+                use_app_fb = bool(cfg_mgr.get("use_app_icon_fallback", True)) if cfg_mgr is not None else True
+                raw_list = rust_bridge.scan_directory(
+                    target_path=self.target_path_str,
+                    icons_dir=rust_bridge.BUNDLED_ICONS_DIR,
+                    thumbs_dir=str(self.thumb_mgr.cache_dir),
+                    show_hidden=self.show_hidden,
+                    is_media_lib=self.is_media_lib,
+                    is_movie_mode=self.is_movie_mode,
+                    show_subtitles=self.show_subtitles,
+                    mediahub_only_videos=self.mediahub_only_videos,
+                    lib_mode=self.lib_mode,
+                    picker_active=bool(self.picker_ctx.isActive),
+                    picker_mode=str(self.picker_ctx.mode),
+                    picker_patterns=list(getattr(self.picker_ctx, "_filter_patterns", []) or []),
+                    folder_size_cache={str(k): int(v) for k, v in dict(self.folder_size_cache).items() if isinstance(v, (int, float)) and v >= 0},
+                    custom_ext_icons={str(k): str(v) for k, v in custom_ext.items()},
+                    default_folder_icon=str(defaults.get("folder", "📁")),
+                    default_file_icon=str(defaults.get("file", "📄")),
+                    default_image_icon=str(defaults.get("image", "🖼️")),
+                    default_video_icon=str(defaults.get("video", "🎬")),
+                )
+                for e in raw_list:
+                    is_dir = bool(e["is_dir"])
+                    ext_lower = e.pop("_ext_low", "")
+                    needs_fb = e.pop("_needs_app_fb", False)
+                    if needs_fb and use_app_fb:
+                        icon_val, type_val = self.determine_icon_func(Path(e["path"]), False)
+                        e["icon"] = icon_val
+                        e["type"] = type_val
+                    e["folder_previews"] = self.thumb_mgr.get_cached_folder_preview(e["path"]) if is_dir else []
+                    progress_val = 0.0
+                    is_watched = False
+                    is_new = False
+                    is_hdr = False
+                    raw_mod = e["raw_mod"]
+                    raw_created = e["raw_created"]
+                    if self.is_media_lib and not is_dir and ext_lower in VIDEO_EXTS:
+                        p_info = self.get_progress_func(e["path"])
+                        progress_val = float(p_info.get("progress", 0.0))
+                        is_watched = bool(p_info.get("watched", False))
+                        if not is_watched and (now_ts - max(raw_mod, raw_created)) <= seven_days_sec:
+                            is_new = True
+                        cached_hdr = self.get_cached_hdr_func(e["path"], raw_mod)
+                        if cached_hdr is not None:
+                            is_hdr = bool(cached_hdr)
+                    elif self.lib_mode == "manga" and not is_dir and ext_lower in MANGA_EXTS:
+                        p_info = self.get_progress_func(e["path"])
+                        progress_val = float(p_info.get("progress", 0.0))
+                        is_watched = bool(p_info.get("watched", False))
+                        if not is_watched and (now_ts - max(raw_mod, raw_created)) <= seven_days_sec:
+                            is_new = True
+                    e["episode_num"] = ""
+                    e["progress"] = progress_val
+                    e["is_watched"] = is_watched
+                    e["is_new"] = is_new
+                    e["is_hdr"] = is_hdr
+                    e["episode_title"] = ""
+                    e["overview"] = ""
+                    e["rating"] = ""
+                    e["poster"] = ""
+                    entries.append(e)
+                self.signals.directoryLoaded.emit(self.target_path_str, entries)
+                return
+            except OSError as os_err:
+                self.signals.directoryLoadError.emit(self.target_path_str, str(os_err))
+                self.signals.directoryLoaded.emit(self.target_path_str, [])
+                return
+            except Exception:
+                entries.clear()
+
         try:
             target_path = Path(self.target_path_str)
             if target_path.exists() and target_path.is_dir():
@@ -1604,6 +1734,15 @@ class FolderSizeTask(QRunnable):
     def run(self):
         if callable(self.get_active_token_fn) and self.get_active_token_fn() != self.token:
             return
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                rust_bridge.set_folder_size_token(self.token)
+                res = rust_bridge.calc_folder_size(self.dir_path, self.token, 2500, 60000)
+                if res is not None and (not callable(self.get_active_token_fn) or self.get_active_token_fn() == self.token):
+                    self.signals.folderSizeReady.emit(self.dir_path, int(max(0, res)))
+                return
+            except Exception:
+                pass
         total = 0
         visited_files = 0
         deadline = time.time() + 2.5
@@ -1639,6 +1778,13 @@ class MultiSelectionSizeTask(QRunnable):
         self.signals = signals
 
     def run(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                tot, fc, dc = rust_bridge.calc_multi_selection_size(self.paths_list)
+                self.signals.multiSelectionSizeReady.emit(self.token, int(tot), int(fc), int(dc))
+                return
+            except Exception:
+                pass
         total_bytes = 0
         file_count = 0
         dir_count = 0
@@ -1716,6 +1862,39 @@ class StorageAnalyzerTask(QRunnable):
         return total
 
     def run(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                clean_cache = {str(k): int(v) for k, v in dict(self.folder_cache).items() if isinstance(v, (int, float)) and v >= 0}
+                raw_entries, total_bytes, new_cache = rust_bridge.analyze_storage(
+                    self.target_dir,
+                    self.show_hidden,
+                    str(self.thumb_mgr.cache_dir),
+                    {},
+                    clean_cache,
+                )
+                for k, v in new_cache:
+                    self.folder_cache[k] = int(v)
+                for e in raw_entries:
+                    needs_fb = e.pop("_needs_app_fb", False)
+                    if needs_fb:
+                        ic, ft = self.determine_icon_func(Path(e["path"]), bool(e["is_dir"]))
+                        e["icon"] = ic
+                        e["type"] = ft
+                    e["folder_previews"] = self.thumb_mgr.get_cached_folder_preview(e["path"]) if e["is_dir"] else []
+                    e["episode_num"] = ""
+                    e["progress"] = 0.0
+                    e["is_watched"] = False
+                    e["is_new"] = False
+                    e["is_movie_item"] = False
+                    e["is_hdr"] = False
+                    e["episode_title"] = ""
+                    e["overview"] = ""
+                    e["rating"] = ""
+                    e["poster"] = ""
+                self.signals.storageAnalyzerReady.emit(self.target_dir, raw_entries, int(total_bytes))
+                return
+            except Exception:
+                pass
         raw_items = []
         total_dir_bytes = 0
         try:
@@ -1787,6 +1966,13 @@ class TrashSizeTask(QRunnable):
         self.signals = signals
 
     def run(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                tot, cnt = rust_bridge.calc_trash_size(self.trash_dirs)
+                self.signals.trashSizeReady.emit(int(tot), int(cnt))
+                return
+            except Exception:
+                pass
         total_bytes = 0
         item_count = 0
         seen = set()
@@ -1837,6 +2023,42 @@ class RecentScannerTask(QRunnable):
         self.signals = signals
 
     def run(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                hits = rust_bridge.scan_recent_files(self.scan_roots, self.show_hidden, 200)
+                entries = []
+                for h in hits:
+                    fp = h["path"]
+                    icon, file_type = self.determine_icon_func(Path(fp), False)
+                    entries.append({
+                        "name": h["name"],
+                        "path": fp,
+                        "is_dir": False,
+                        "size": h["size"],
+                        "modified": h["modified"],
+                        "created": h["created"],
+                        "icon": icon,
+                        "type": file_type,
+                        "raw_size": h["raw_size"],
+                        "raw_mod": h["raw_mod"],
+                        "raw_created": h["raw_created"],
+                        "thumb": self.thumb_mgr.get_existing_thumbnail(fp),
+                        "folder_previews": [],
+                        "episode_num": "",
+                        "progress": 0.0,
+                        "is_watched": False,
+                        "is_new": False,
+                        "is_movie_item": False,
+                        "is_hdr": False,
+                        "episode_title": "",
+                        "overview": "",
+                        "rating": "",
+                        "poster": "",
+                    })
+                self.signals.recentEntriesReady.emit(entries)
+                return
+            except Exception:
+                pass
         heap = []  # min-heap of (timestamp, full_path, name, raw_size, mtime, ctime)
         seen_paths = set()
         max_keep = 200
@@ -2797,9 +3019,10 @@ class FileManagerBackend(QObject):
         self._swap_mouse_buttons = bool(self.config_mgr.get("swap_mouse_buttons", False))
         self._auto_play_hdr = bool(self.config_mgr.get("auto_play_hdr", True))
         self._mpv_auto_fullscreen = bool(self.config_mgr.get("mpv_auto_fullscreen", True))
-        # Always reset Anonymous Mode to False on startup/shutdown
+        # Always reset Anonymous Mode to False on startup/shutdown (skip redundant fsync if already False)
         self._anonymous_mode = False
-        self.config_mgr.set("anonymous_mode", False)
+        if bool(self.config_mgr.get("anonymous_mode", False)):
+            self.config_mgr.set("anonymous_mode", False)
         self._media_hub_sections = []
         self._is_loading_media_hub = False
         self._media_hub_build_in_flight = False
@@ -3863,6 +4086,10 @@ class FileManagerBackend(QObject):
 
         def _hash_worker():
             try:
+                if rust_bridge.HAS_RUST_CORE:
+                    md5_hex, sha256_hex = rust_bridge.hash_file_md5_sha256(abs_p)
+                    self.signals.fileHashesReady.emit(abs_p, {"md5": md5_hex, "sha256": sha256_hex})
+                    return
                 h_md5 = hashlib.md5()
                 h_sha256 = hashlib.sha256()
                 with open(abs_p, "rb") as f:
@@ -4197,7 +4424,9 @@ class FileManagerBackend(QObject):
     def shutdownCleanup(self):
         if self._anonymous_mode:
             self._anonymous_mode = False
-        self.config_mgr.set("anonymous_mode", False)
+        if bool(self.config_mgr.get("anonymous_mode", False)):
+            self.config_mgr.set("anonymous_mode", False)
+        rust_bridge.flush_thumb_manifest()
         PERF.stop_and_dump()
 
     # ==========================================================================
@@ -4249,8 +4478,12 @@ class FileManagerBackend(QObject):
                     return
             except Exception:
                 pass
-        cmd_daemon = [sys.executable, "--daemon"] if getattr(sys, "frozen", False) else [sys.executable, str(self._get_daemon_script_path())]
-        if getattr(sys, "frozen", False) or self._get_daemon_script_path().exists():
+        rust_bin = rust_bridge.get_rust_daemon_binary()
+        if rust_bin is not None:
+            cmd_daemon = [str(rust_bin)]
+        else:
+            cmd_daemon = [sys.executable, "--daemon"] if getattr(sys, "frozen", False) else [sys.executable, str(self._get_daemon_script_path())]
+        if rust_bin is not None or getattr(sys, "frozen", False) or self._get_daemon_script_path().exists():
             try:
                 subprocess.Popen(
                     cmd_daemon,
@@ -4296,8 +4529,12 @@ class FileManagerBackend(QObject):
                 return srv.read_text(encoding="utf-8")
             except Exception:
                 pass
-        script = self._get_daemon_script_path()
-        exec_line = f'"{sys.executable}" --daemon' if getattr(sys, "frozen", False) else f'"{sys.executable}" "{script}"'
+        rust_bin = rust_bridge.get_rust_daemon_binary()
+        if rust_bin is not None:
+            exec_line = f'"{rust_bin}"'
+        else:
+            script = self._get_daemon_script_path()
+            exec_line = f'"{sys.executable}" --daemon' if getattr(sys, "frozen", False) else f'"{sys.executable}" "{script}"'
         return (
             "[Unit]\n"
             "Description=Find Media Library MPV Tracker & HDR Daemon\n"
@@ -7362,6 +7599,11 @@ class FileManagerBackend(QObject):
         fansub brackets, decimal episodes (12.5), and complex release strings.
         Returns (badge_str: str or None, sort_float: float or None).
         """
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.parse_episode_info(filename)
+            except Exception:
+                pass
         stem = Path(filename).stem
 
         def _fmt(raw_num_str: str):
@@ -7458,6 +7700,11 @@ class FileManagerBackend(QObject):
         `فصل`, `شابتر`, `Vol`, `المجلد`), Arabic-Indic/Persian digits, and fractional chapters (`10.5`).
         Returns (badge_str: str, sort_tuple: (vol_float, ch_float)).
         """
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.parse_chapter_info(filename)
+            except Exception:
+                pass
         stem = Path(filename).stem
         # Normalize Arabic-Indic & Persian digits to ASCII
         trans = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
@@ -7518,6 +7765,11 @@ class FileManagerBackend(QObject):
         Formats clean English display labels (e.g. `Chapter 1`, `Chapter 61.5`, `Vol 2 · Chapter 5`)
         after sorting while keeping the raw filename intact for disk operations & Details panel.
         """
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.format_manga_display_title(filename, fallback_idx)
+            except Exception:
+                pass
         _, (vol_val, ch_val) = self._parse_chapter_info(filename)
         if ch_val < 999999.0:
             fmt_ch = str(int(ch_val)) if float(ch_val).is_integer() else str(ch_val)
@@ -8035,6 +8287,35 @@ class FileManagerBackend(QObject):
         self.trashInfoChanged.emit()
 
     def _sort_entries(self, entries, is_series_lib: bool = False):
+        if rust_bridge.HAS_RUST_CORE and entries:
+            try:
+                exact_fv = self.config_mgr.get_folder_view(str(self._current_path)) if is_series_lib else None
+                has_manual = bool(is_series_lib and exact_fv and not exact_fv.get("cascade", False) and self._sort_by != "name")
+                ep_rev = bool(is_series_lib and not self._sort_ascending) if (exact_fv and not exact_fv.get("cascade", False)) else False
+                order = rust_bridge.sort_entry_indices(
+                    [e["name"] for e in entries],
+                    [bool(e["is_dir"]) for e in entries],
+                    [int(e.get("raw_size", 0) or 0) for e in entries],
+                    [float(e.get("raw_mod", 0.0) or 0.0) for e in entries],
+                    [float(e.get("raw_created", 0.0) or 0.0) for e in entries],
+                    [bool(e.get("is_pinned", False)) for e in entries],
+                    [e.get("_ep_sort") for e in entries],
+                    self._sort_by,
+                    bool(self._sort_ascending),
+                    bool(is_series_lib),
+                    has_manual,
+                    ep_rev,
+                )
+                combined = [entries[i] for i in order]
+                if self._recent_extracted_paths and str(self._current_path) == self._recent_extracted_dir:
+                    ext_set = set(self._recent_extracted_paths)
+                    normal_items = [e for e in combined if os.path.abspath(e.get("path", "")) not in ext_set]
+                    bottom_items = [e for e in combined if os.path.abspath(e.get("path", "")) in ext_set]
+                    combined = normal_items + bottom_items
+                entries[:] = combined
+                return
+            except Exception:
+                pass
         rev = not self._sort_ascending
 
         def natural_keys(text):
@@ -9767,6 +10048,11 @@ class FileManagerBackend(QObject):
                         pass
 
                 def _copy_path_with_progress(src_p: Path, dst_p: Path):
+                    if rust_bridge.HAS_RUST_CORE:
+                        def _rust_cb(c_b, t_b, c_nm):
+                            _emit_prog(int(c_b), int(t_b), str(c_nm))
+                        rust_bridge.copy_path_with_progress(str(src_p), str(dst_p), _rust_cb)
+                        return
                     total_b = _calc_total_bytes(src_p)
                     copied_ref = [0]
                     _emit_prog(0, total_b, src_p.name)
@@ -10017,7 +10303,28 @@ class FileManagerBackend(QObject):
             name_low = abs_arc.lower()
 
             try:
-                if zipfile.is_zipfile(abs_arc):
+                if rust_bridge.HAS_RUST_CORE and (
+                    name_low.endswith(".zip")
+                    or any(name_low.endswith(x) for x in (".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz"))
+                ):
+                    r_info = rust_bridge.inspect_archive(abs_arc)
+                    is_encrypted = bool(r_info.get("is_encrypted", False))
+                    total_uncompressed = int(r_info.get("total_uncompressed", 0))
+                    total_compressed = int(r_info.get("total_compressed", 0))
+                    for re_ent in r_info.get("entries", []):
+                        is_d = bool(re_ent["is_dir"])
+                        sz = int(re_ent["raw_size"])
+                        csz = int(re_ent["compressed_size"])
+                        entries.append({
+                            "name": re_ent["name"],
+                            "rel_path": re_ent["rel_path"],
+                            "is_dir": is_d,
+                            "size": "Folder" if is_d else self._format_size(sz),
+                            "compressed_size": "-" if (is_d or csz == 0) else self._format_size(csz),
+                            "raw_size": sz,
+                            "encrypted": bool(re_ent["encrypted"]),
+                        })
+                elif zipfile.is_zipfile(abs_arc):
                     try:
                         zf_ctx = zipfile.ZipFile(abs_arc, "r", metadata_encoding="cp1256")
                     except TypeError:

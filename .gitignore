@@ -29,3 +29,9 @@ Thumbs.db
 dist/
 build/
 *.spec
+
+
+# Rust backend build artifacts (source in rust/ is tracked)
+rust/target/
+core/find_core*.so
+core/find-media-daemon

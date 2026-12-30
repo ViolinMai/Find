@@ -1,0 +1,27 @@
+[package]
+name = "find_engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jwalk = "0.8"
+rayon = "1.10"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
+fast_image_resize = "6.0"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1.0"
+bzip2 = "0.5"
+xz2 = "0.1"
+md-5 = "0.10"
+sha2 = "0.10"
+hex = "0.4"
+rustc-hash = "2.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+memchr = "2.7"
+walkdir = "2.5"

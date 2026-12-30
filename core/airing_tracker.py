@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
+from core import rust_bridge
 
 
 def _get_airing_logger() -> logging.Logger:
@@ -39,6 +40,12 @@ AIRING_LOG = _get_airing_logger()
 
 
 def _save_rounded_airing_poster(raw_bytes: bytes, dest_png: Path):
+    if rust_bridge.HAS_RUST_CORE:
+        try:
+            rust_bridge.save_rounded_poster(raw_bytes, str(dest_png), 0.03)
+            return
+        except Exception:
+            pass
     try:
         with Image.open(BytesIO(raw_bytes)) as im:
             im_rgba = im.convert("RGBA")

@@ -12,6 +12,7 @@ import zipfile
 from pathlib import Path
 from PySide6.QtCore import QObject, Signal, QRunnable, QThreadPool, QTimer
 from PIL import Image, ImageDraw, ImageChops
+from core import rust_bridge
 
 _MANIFEST_LOCK = threading.Lock()
 _GEN_LOCKS_GUARD = threading.Lock()
@@ -124,6 +125,11 @@ def _record_manifest_entry(cache_dir: Path, thumb_filename: str, src_path: str):
 
 
 def generate_single_thumbnail_sync(file_path: str, cache_dir: Path, save_to_cache: bool = True) -> str:
+    if rust_bridge.HAS_RUST_CORE:
+        try:
+            return rust_bridge.generate_single_thumbnail(file_path, str(cache_dir), save_to_cache)
+        except Exception:
+            pass
     try:
         p = Path(file_path)
         if not p.exists() or not p.is_file():
@@ -356,6 +362,17 @@ class FolderPreviewTask(QRunnable):
         self.callback_signal = callback_signal
 
     def run(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                previews = rust_bridge.scan_folder_preview(self.folder_path, str(self.cache_dir), self.show_hidden)
+                if previews:
+                    if hasattr(self.callback_signal, "emit"):
+                        self.callback_signal.emit(self.folder_path, previews)
+                    elif callable(self.callback_signal):
+                        self.callback_signal(self.folder_path, previews)
+                return
+            except Exception:
+                pass
         media_hits = []
         text_hits = []
 
@@ -544,6 +561,11 @@ class ThumbnailManager(QObject):
     def get_existing_thumbnail(self, file_path: str):
         if not file_path:
             return ""
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.get_existing_thumbnail(file_path, str(self.cache_dir))
+            except Exception:
+                pass
         ext_low = os.path.splitext(file_path)[1].lower()
         if ext_low == ".svg":
             return file_path

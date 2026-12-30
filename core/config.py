@@ -8,6 +8,7 @@ if os.name == "nt":
 else:
     import fcntl
 from pathlib import Path
+from core import rust_bridge
 
 
 class ConfigManager:
@@ -566,6 +567,11 @@ class ConfigManager:
         self.set("subfolder_cascade_views", cascades)
 
     def get_cache_size_bytes(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.get_cache_size_bytes(str(self.cache_dir))
+            except Exception:
+                pass
         total = 0
         try:
             for p in self.cache_dir.rglob("*"):
@@ -576,6 +582,14 @@ class ConfigManager:
         return total
 
     def clean_cache(self, force_all=False):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                visit_counts = dict(self.get("folder_visit_counts", {}) or {})
+                max_mb = float(self.get("max_cache_mb", 500) or 500)
+                rust_bridge.clean_cache(str(self.cache_dir), max_mb, visit_counts, bool(force_all))
+                return
+            except Exception:
+                pass
         thumbs_dir = self.cache_dir / "thumbs"
         manifest_path = self.cache_dir / "thumb_manifest.json"
 

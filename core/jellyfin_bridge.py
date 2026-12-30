@@ -13,6 +13,7 @@ else:
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageOps
 from PySide6.QtCore import QObject, Signal, QRunnable
+from core import rust_bridge
 
 
 class JellyfinSignals(QObject):
@@ -30,6 +31,12 @@ FIELDS = (
 
 
 def _save_smooth_rounded_poster(raw_bytes: bytes, dest_png: Path, zoom_crop_pct: float = 0.035):
+    if rust_bridge.HAS_RUST_CORE:
+        try:
+            rust_bridge.save_rounded_poster(raw_bytes, str(dest_png), float(zoom_crop_pct))
+            return
+        except Exception:
+            pass
     with Image.open(BytesIO(raw_bytes)) as im:
         im_rgba = im.convert("RGBA")
         w, h = im_rgba.size
@@ -169,6 +176,12 @@ class JellyfinSyncLogger:
         return cls._TOKEN_RE.sub(r'\1[REDACTED]', str(text or ""))
 
     def _trim_if_needed_locked(self):
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                rust_bridge.trim_log_file_if_needed(str(self.log_path), self.max_bytes, self.trim_target_bytes)
+                return
+            except Exception:
+                pass
         try:
             if not self.log_path.exists():
                 return
@@ -725,6 +738,11 @@ class JellyfinBridge:
         codecs (x264, x265, 10bit), years (2024), and CRC32 hashes.
         Returns (season_int_or_None, ep_float_or_None, ep_clean_str).
         """
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.parse_season_episode(filename)
+            except Exception:
+                pass
         stem = Path(filename).stem
         season_num = None
 
@@ -2008,6 +2026,11 @@ class JellyfinBridge:
 
     @staticmethod
     def _write_rounded_bgra_thumb(src_img_path: str, dest_bgra: Path, target_w: int = 120, target_h: int = 68) -> bool:
+        if rust_bridge.HAS_RUST_CORE:
+            try:
+                return rust_bridge.write_rounded_bgra_thumb(src_img_path, str(dest_bgra), target_w, target_h)
+            except Exception:
+                pass
         try:
             with Image.open(src_img_path) as im:
                 im_rgba = ImageOps.fit(im.convert("RGBA"), (target_w, target_h), method=Image.Resampling.LANCZOS)
